@@ -26,7 +26,7 @@ from studiowright.browser import ChromeSession, DownloadCatcher, ensure_renderin
 from studiowright.flow import batchexecute as be
 from studiowright.flow import replies
 from studiowright.flow import selectors as s
-from studiowright.flow.options import ImageOptions, VideoOptions, count_pattern, duration_pattern
+from studiowright.flow.options import Aspect, ImageOptions, VideoOptions, count_pattern, duration_pattern
 from studiowright.pacing import env_seconds
 
 log = logging.getLogger("studiowright.flow")
@@ -490,6 +490,28 @@ class FlowPage:
                 raise FlowError(f"Flow offers no {seconds} s clip; the slider stops at {now} s")
         raise FlowError(f"could not set the clip length to {seconds} s")
 
+    async def _aspect(self, pane: Locator, aspect: Aspect) -> None:
+        """Pick the aspect ratio: Flow moved image aspects into a dropdown menu (Dec 2026);
+        video mode and older accounts still use radios."""
+        menu_btn = pane.locator(s.ASPECT_MENU_BUTTON)
+        if not await menu_btn.count():
+            await self._radio(pane, icon=aspect.icon)
+            return
+        button = menu_btn.first
+        current = " ".join((await button.inner_text()).replace("arrow_drop_down", "").split())
+        if re.search(rf"(?<!\d){re.escape(aspect.value)}(?!\d)", current):
+            return
+        await button.click()
+        entries = self.page.locator(s.MENU_ITEM_RADIO)
+        item = entries.filter(has_text=re.compile(rf"^\s*{re.escape(aspect.value)}(?!\d)"))
+        try:
+            await item.first.wait_for(state="visible", timeout=5000)
+        except Exception as exc:
+            await self.page.keyboard.press("Escape")
+            raise FlowError(f"Flow offers no aspect {aspect.value!r} here") from exc
+        await item.first.click()
+        await self.page.wait_for_timeout(200)
+
     async def apply_image_options(self, options: ImageOptions) -> None:
         lines = await self.chip_lines()
         if (
@@ -502,7 +524,7 @@ class FlowPage:
         pane = await self._settings_pane()
         await self._radio(pane, icon=s.MODE_IMAGE)
         await self._model(pane, options.model.label)
-        await self._radio(pane, icon=options.aspect.icon)
+        await self._aspect(pane, options.aspect)
         await self._radio(pane, text=count_pattern(options.count))
         await self.page.keyboard.press("Escape")
         await self.page.wait_for_timeout(250)
@@ -513,7 +535,7 @@ class FlowPage:
         await self._radio(pane, icon=s.MODE_VIDEO)
         await self._radio(pane, icon=options.mode.icon)
         await self._model(pane, options.model.label)
-        await self._radio(pane, icon=options.aspect.icon)
+        await self._aspect(pane, options.aspect)
         if options.resolution:
             await self._radio(pane, text=options.resolution)
         if options.duration:

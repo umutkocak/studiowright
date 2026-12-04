@@ -138,13 +138,27 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
         pane = await flow._settings_pane()
         await flow._radio(pane, icon=s.MODE_IMAGE)
         radios = pane.locator(s.RADIO)
-        missing = [
-            aspect.value
-            for aspect in Aspect
-            if not await radios.filter(
-                has=page.locator(f"mat-icon:text-is('{aspect.icon}')")
-            ).count()
-        ]
+        aspect_btn = pane.locator(s.ASPECT_MENU_BUTTON)
+        if await aspect_btn.count():
+            await aspect_btn.first.click()
+            entries = page.locator(s.MENU_ITEM_RADIO)
+            await entries.first.wait_for(state="visible", timeout=5000)
+            offered_aspects = [await entries.nth(i).inner_text() for i in range(await entries.count())]
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(150)
+            missing = [
+                aspect.value
+                for aspect in Aspect
+                if not any(re.match(rf"^\s*{re.escape(aspect.value)}(?!\d)", text) for text in offered_aspects)
+            ]
+        else:
+            missing = [
+                aspect.value
+                for aspect in Aspect
+                if not await radios.filter(
+                    has=page.locator(f"mat-icon:text-is('{aspect.icon}')")
+                ).count()
+            ]
         for n in COUNTS:
             if not await radios.filter(has_text=count_pattern(n)).count():
                 missing.append(f"x{n}")
