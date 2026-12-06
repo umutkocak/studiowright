@@ -26,7 +26,13 @@ from studiowright.browser import ChromeSession, DownloadCatcher, ensure_renderin
 from studiowright.flow import batchexecute as be
 from studiowright.flow import replies
 from studiowright.flow import selectors as s
-from studiowright.flow.options import ImageOptions, VideoOptions, count_pattern, duration_pattern
+from studiowright.flow.options import (
+    Aspect,
+    ImageOptions,
+    VideoOptions,
+    count_pattern,
+    duration_pattern,
+)
 from studiowright.pacing import env_seconds
 
 log = logging.getLogger("studiowright.flow")
@@ -463,6 +469,47 @@ class FlowPage:
         await item.first.click()
         await self.page.wait_for_timeout(200)
 
+    async def aspect_values(self, pane: Locator) -> list[str] | None:
+        """The ratios the aspect menu offers ("16:9", ...), or None where Flow still shows
+        the aspects as radios. Leaves the menu closed and the pane open."""
+        button = pane.locator(s.ASPECT_MENU_BUTTON).first
+        if not await button.count():
+            return None
+        await button.click()
+        items = self.page.locator(s.ASPECT_MENU_ITEM)
+        await items.first.wait_for(state="visible", timeout=5000)
+        values = []
+        for index in range(await items.count()):
+            label = items.nth(index).locator(s.MODEL_LABEL)
+            text = await (label.first if await label.count() else items.nth(index)).inner_text()
+            values.append(text.split()[0] if text.split() else "")
+        await self.page.keyboard.press("Escape")
+        await self.page.wait_for_timeout(200)
+        return values
+
+    async def _aspect(self, pane: Locator, aspect: Aspect) -> None:
+        """Pick the aspect ratio: a menu (since December 2026) or the older radios."""
+        button = pane.locator(s.ASPECT_MENU_BUTTON).first
+        if not await button.count():
+            await self._radio(pane, icon=aspect.icon)
+            return
+        shown = button.locator(s.ASPECT_MENU_VALUE)
+        if await shown.count() and (await shown.first.inner_text()).strip() == aspect.value:
+            return
+        await button.click()
+        exact = re.compile(rf"^\s*{re.escape(aspect.value)}\s*$")
+        entries = self.page.locator(s.ASPECT_MENU_ITEM)
+        item = entries.filter(has=self.page.locator(s.MODEL_LABEL).filter(has_text=exact)).or_(
+            entries.filter(has_text=re.compile(rf"^\s*{re.escape(aspect.value)}(\s|$)"))
+        )
+        try:
+            await item.first.wait_for(state="visible", timeout=5000)
+        except Exception as exc:
+            await self.page.keyboard.press("Escape")
+            raise FlowError(f"Flow offers no aspect ratio {aspect.value} here") from exc
+        await item.first.click()
+        await self.page.wait_for_timeout(200)
+
     async def _duration(self, pane: Locator, seconds: int) -> None:
         """Pick the clip length: a radio (Omni 1.1) or the slider (Omni 1.2, 3-15 s)."""
         if await pane.locator(s.RADIO).filter(has_text=duration_pattern(seconds)).count():
@@ -502,7 +549,7 @@ class FlowPage:
         pane = await self._settings_pane()
         await self._radio(pane, icon=s.MODE_IMAGE)
         await self._model(pane, options.model.label)
-        await self._radio(pane, icon=options.aspect.icon)
+        await self._aspect(pane, options.aspect)
         await self._radio(pane, text=count_pattern(options.count))
         await self.page.keyboard.press("Escape")
         await self.page.wait_for_timeout(250)
@@ -513,7 +560,7 @@ class FlowPage:
         await self._radio(pane, icon=s.MODE_VIDEO)
         await self._radio(pane, icon=options.mode.icon)
         await self._model(pane, options.model.label)
-        await self._radio(pane, icon=options.aspect.icon)
+        await self._aspect(pane, options.aspect)
         if options.resolution:
             await self._radio(pane, text=options.resolution)
         if options.duration:

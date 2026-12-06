@@ -138,13 +138,17 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
         pane = await flow._settings_pane()
         await flow._radio(pane, icon=s.MODE_IMAGE)
         radios = pane.locator(s.RADIO)
-        missing = [
-            aspect.value
-            for aspect in Aspect
-            if not await radios.filter(
-                has=page.locator(f"mat-icon:text-is('{aspect.icon}')")
-            ).count()
-        ]
+        offered = await flow.aspect_values(pane)
+        if offered is not None:
+            missing = [aspect.value for aspect in Aspect if aspect.value not in offered]
+        else:
+            missing = [
+                aspect.value
+                for aspect in Aspect
+                if not await radios.filter(
+                    has=page.locator(f"mat-icon:text-is('{aspect.icon}')")
+                ).count()
+            ]
         for n in COUNTS:
             if not await radios.filter(has_text=count_pattern(n)).count():
                 missing.append(f"x{n}")

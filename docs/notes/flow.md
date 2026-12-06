@@ -102,6 +102,10 @@ request the page signed would be circumvention. So:
   frames / ingredients mode.
 - Settings live in an overlay pane with radio groups (aspect, count, model, duration,
   resolution); the pane sometimes needs a second click to open.
+- Since 6 Dec 2026 the aspect ratio is a menu (`flow-aspect-ratio-menu`, entries with
+  `role=menuitemradio`: 8:1 to 1:8, fourteen ratios) instead of radios, so the pane has two
+  drop-down buttons. The model one is the button that is not `.aspect-ratio-menu-trigger`.
+  Image mode also gained a "thinking level" radio group (low/medium/high), left as Flow sets it.
 - The end frame is set from the empty chip → the asset whose `/asb/<token>` matches the
   grid image → "add to prompt".
 - Upload: Ctrl+U after blurring the composer, with the toolbar's add → upload as a

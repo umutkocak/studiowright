@@ -22,7 +22,12 @@ OVERLAY = ".cdk-overlay-pane"
 SETTINGS_PANE = f"{OVERLAY}:has([role='radiogroup'])"
 RADIO = "[role='radio']"
 MENU_ITEM = "[role='menuitem']"
-MODEL_MENU_BUTTON = f"button{icon('arrow_drop_down')}"
+#: Since December 2026 the aspect ratio is a menu too (it used to be radios), so the pane has
+#: two drop-down buttons; the model one is the one that is not the aspect trigger.
+ASPECT_MENU_BUTTON = "flow-aspect-ratio-menu button.aspect-ratio-menu-trigger"
+ASPECT_MENU_VALUE = ".aspect-ratio-menu-trigger-label"
+ASPECT_MENU_ITEM = "[role='menuitemradio']"
+MODEL_MENU_BUTTON = f"button{icon('arrow_drop_down')}:not(.aspect-ratio-menu-trigger)"
 #: A model menu entry's name; a caption beside it may say when the model retires.
 MODEL_LABEL = "span.label"
 MODEL_CAPTION = "span.caption"
