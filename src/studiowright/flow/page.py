@@ -501,8 +501,15 @@ class FlowPage:
             await self.page.wait_for_timeout(150)
 
     async def _close_pane(self) -> None:
-        await self.page.keyboard.press("Escape")
-        await self.page.wait_for_timeout(250)
+        """Close the settings pane; one left open would cover the prompt box."""
+        for _ in range(3):
+            await self.page.keyboard.press("Escape")
+            await self.page.wait_for_timeout(200)
+            if not await self.page.locator(s.SETTINGS_PANE).count():
+                return
+            await self.page.mouse.click(5, 5)
+            await self.page.wait_for_timeout(150)
+        raise FlowError("Flow's settings pane stayed open; nothing was submitted")
 
     async def _model(self, pane: Locator, model: ImageModel | VideoModel) -> None:
         label = model.label
@@ -1258,7 +1265,9 @@ class FlowPage:
 
 
 _PRICE = re.compile(
-    r"(\d+)\s*(?:kredi|credits?|crédits?|créditos?|Credits?|Kredite?)", re.IGNORECASE
+    r"(\d+)\s*(?:kredi|credits?|crédits?|créditos?|Kredite?"
+    r"|[个個]?\s*(?:点数|點數|积分|積分)|クレジット|크레딧)",
+    re.IGNORECASE,
 )
 
 

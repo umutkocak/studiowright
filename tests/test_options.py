@@ -111,6 +111,7 @@ def test_count_pattern_is_exact() -> None:
     [
         ("x1 x2 x3 x4 Üretme işlemi için 4 kredi kullanılır", 4),
         ("4s 6s 8s 10s Generating will use 12 credits", 12),
+        ("生成将消耗 15 个点数", 15),
         ("no price here 8s 720p", None),
     ],
 )
