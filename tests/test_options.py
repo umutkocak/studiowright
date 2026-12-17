@@ -26,8 +26,44 @@ def test_image_model_accepts_value_or_name(value: str, expected: o.ImageModel) -
 
 
 @pytest.mark.parametrize("aspect", ["16:9", "4:3", "1:1", "3:4", "9:16"])
-def test_every_image_aspect_has_an_icon(aspect: str) -> None:
-    assert o.ImageOptions.build(aspect=aspect).aspect.icon.startswith("crop_")
+def test_aspects_of_the_older_radio_pane_have_an_icon(aspect: str) -> None:
+    icon = o.ImageOptions.build(aspect=aspect).aspect.icon
+    assert icon and icon.startswith("crop_")
+
+
+def test_menu_only_aspects_have_no_icon() -> None:
+    assert len(o.Aspect) == 14
+    assert o.ImageOptions.build(aspect="21:9").aspect.icon is None
+
+
+def test_nano_banana_3_takes_a_resolution_and_a_thinking_level() -> None:
+    opts = o.ImageOptions.build("nano-banana-3", resolution="1K", thinking="High")
+    assert (opts.resolution, opts.thinking) == ("1k", "high")
+    # Nothing asked for: the page sets the model's own presets.
+    opts = o.ImageOptions.build("nano-banana-3")
+    assert (opts.resolution, opts.thinking) == (None, None)
+    assert (opts.model.default_resolution, opts.model.default_thinking) == ("2k", "medium")
+    with pytest.raises(o.OptionError, match="resolution must be one of"):
+        o.ImageOptions.build("nano-banana-3", resolution="4k")
+
+
+def test_image_choices_a_model_lacks_are_refused() -> None:
+    assert o.ImageOptions.build("nano-banana-2.1", thinking="low").thinking == "low"
+    with pytest.raises(o.OptionError, match=r"nano-banana-2\.1 has no resolution choice"):
+        o.ImageOptions.build("nano-banana-2.1", resolution="2k")
+    with pytest.raises(o.OptionError, match="nano-banana-2-lite has no thinking choice"):
+        o.ImageOptions.build("nano-banana-2-lite", thinking="low")
+
+
+@pytest.mark.parametrize("model", ["omni-flash", "veo-fast", "veo-quality"])
+def test_withdrawn_models_are_inactive_but_kept(model: str, monkeypatch) -> None:
+    monkeypatch.delenv(o.ALLOW_RETIRED_ENV, raising=False)
+    with pytest.raises(
+        o.ModelRetired, match=r"withdrew it on 7 December 2026; use omni-flash-1\.2"
+    ):
+        o.VideoOptions.build(model=model)
+    monkeypatch.setenv(o.ALLOW_RETIRED_ENV, "1")
+    assert o.VideoOptions.build(model=model).model.value == model
 
 
 def test_unknown_values_name_the_choices() -> None:
@@ -43,17 +79,19 @@ def test_video_rejects_image_only_aspects() -> None:
 
 
 def test_omni_validates_duration_and_resolution() -> None:
-    opts = o.VideoOptions.build(model="omni-flash", resolution="360p", duration=4)
-    assert (opts.resolution, opts.duration) == ("360p", 4)
+    opts = o.VideoOptions.build()
+    assert (opts.model.value, opts.resolution, opts.duration) == ("omni-flash-1.2", "720p", 8)
     with pytest.raises(o.OptionError, match="duration"):
-        o.VideoOptions.build(duration=5)
+        o.VideoOptions.build(duration=2)
     with pytest.raises(o.OptionError, match="resolution"):
         o.VideoOptions.build(resolution="1080p")
 
 
-def test_veo_drops_length_and_resolution() -> None:
-    opts = o.VideoOptions.build(model="veo-quality", resolution="360p", duration=4)
-    assert (opts.resolution, opts.duration) == (None, None)
+def test_veo_lite_has_a_length_but_no_resolution() -> None:
+    opts = o.VideoOptions.build(model="veo-lite", resolution="360p", duration=4)
+    assert (opts.resolution, opts.duration) == (None, 4)
+    with pytest.raises(o.OptionError, match=r"\(4, 6, 8\)"):
+        o.VideoOptions.build(model="veo-lite", duration=10)
 
 
 @pytest.mark.parametrize(
@@ -82,7 +120,7 @@ def test_credit_price(text: str, price: int | None) -> None:
     assert credit_price(text) == price
 
 
-def test_omni_1_2_takes_any_whole_second_from_3_to_15() -> None:
+def test_omni_1_2_takes_any_whole_second_from_3_to_15(monkeypatch) -> None:
     for seconds in (3, 5, 7, 12, 15):
         opts = o.VideoOptions.build(model="omni-flash-1.2", resolution="720p", duration=seconds)
         assert (opts.model.label, opts.duration) == ("Omni 1.2 Flash", seconds)
@@ -91,8 +129,8 @@ def test_omni_1_2_takes_any_whole_second_from_3_to_15() -> None:
             o.VideoOptions.build(model="omni-flash-1.2", duration=seconds)
     with pytest.raises(o.OptionError, match="resolution"):
         o.VideoOptions.build(model="omni-flash-1.2", resolution="1080p")
-    # Omni 1.1 keeps its four radios.
+    # Omni 1.1 is inactive, but keeps its four radios.
+    monkeypatch.setenv(o.ALLOW_RETIRED_ENV, "1")
     assert o.VideoModel.OMNI_FLASH.durations == (4, 6, 8, 10)
     with pytest.raises(o.OptionError, match=r"\(4, 6, 8, 10\)"):
         o.VideoOptions.build(model="omni-flash", duration=5)
-    assert o.VideoModel.VEO_LITE.durations == ()

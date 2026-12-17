@@ -12,7 +12,11 @@ from mcp.server.mcpserver import MCPServer
 from studiowright import paths
 from studiowright.flow.options import (
     COUNTS,
+    IMAGE_RESOLUTIONS,
+    LEAVING,
     RESOLUTIONS,
+    RETIRED,
+    THINKING_LEVELS,
     VIDEO_ASPECTS,
     Aspect,
     ImageModel,
@@ -67,25 +71,49 @@ def _out(out_dir: str | None) -> Path | None:
 
 @server.tool()
 async def flow_options() -> dict[str, Any]:
-    """List every model and option Flow offers, with the defaults."""
+    """List every model and option Flow offers, with the defaults.
+
+    "inactive" models are ones Flow has withdrawn: StudioWright refuses them and names the
+    successor. "leaving" models still work on some accounts until the date given.
+    """
+
+    def fates(table: dict[Any, Any], kind: type) -> dict[str, str]:
+        return {
+            m.value: f"withdrawn {gone.on}; use {gone.successor}"
+            for m, gone in table.items()
+            if isinstance(m, kind)
+        }
+
     return {
         "image": {
-            "models": [m.value for m in ImageModel],
+            "models": [m.value for m in ImageModel if m not in RETIRED],
             "default_model": ImageModel.NANO_BANANA_2_1.value,
+            "leaving": fates(LEAVING, ImageModel),
             "aspects": [a.value for a in Aspect],
             "counts": list(COUNTS),
+            "resolutions": {
+                m.value: {"choices": list(IMAGE_RESOLUTIONS), "default": m.default_resolution}
+                for m in ImageModel
+                if m.default_resolution
+            },
+            "thinking": {
+                m.value: {"choices": list(THINKING_LEVELS), "default": m.default_thinking}
+                for m in ImageModel
+                if m.default_thinking
+            },
         },
         "video": {
-            "models": [m.value for m in VideoModel],
-            "default_model": VideoModel.OMNI_FLASH.value,
+            "models": [m.value for m in VideoModel if m not in RETIRED],
+            "default_model": VideoOptions().model.value,
+            "inactive": fates(RETIRED, VideoModel),
             "modes": {
                 "frames": "optional start/end frames; text-only when none",
                 "ingredients": "up to several reference images",
             },
             "aspects": [a.value for a in VIDEO_ASPECTS],
             "resolutions (omni only)": list(RESOLUTIONS),
-            "durations_s (omni only)": {
-                m.value: list(m.durations) for m in VideoModel if m.durations
+            "durations_s": {
+                m.value: list(m.durations) for m in VideoModel if m.durations and m not in RETIRED
             },
             "counts": list(COUNTS),
         },
@@ -102,17 +130,25 @@ async def flow_generate_image(
     project: str | None = None,
     out_dir: str | None = None,
     size: str | None = None,
+    resolution: str | None = None,
+    thinking: str | None = None,
     profile: str | None = None,
 ) -> dict[str, Any]:
     """Generate 1-4 images in Google Flow and save them locally.
 
+    model: "nano-banana-2.1" (default), "nano-banana-3" (most precise, native 2K),
+    "nano-banana-2-lite" or "nano-banana-pro" (leaves Flow on 22 December 2026).
+    aspect: 8:1, 4:1, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3, 9:16, 1:4 or 1:8.
     refs: reference images, each a local file path or a Flow media id.
-    size: download size as Flow labels it ("1K" original, "2K" upscaled); default original.
+    resolution: "1k" or "2k", what Nano Banana 3 generates (default 2k).
+    thinking: "low", "medium" or "high" for Nano Banana 3 (default medium) and 2.1 (high).
+    size: download size as Flow labels it, upscaled when larger than what was generated
+    ("2K", "4K", "8K"); default original.
     Returns file paths, media ids, image sizes and the job id.
     """
     request = ImageRequest(
         prompt,
-        ImageOptions.build(model, aspect, count),
+        ImageOptions.build(model, aspect, count, resolution, thinking),
         tuple(refs or ()),
         project,
         _out(out_dir),
@@ -125,7 +161,7 @@ async def flow_generate_image(
 @server.tool()
 async def flow_generate_video(
     prompt: str,
-    model: str = VideoModel.OMNI_FLASH.value,
+    model: str = VideoOptions().model.value,
     mode: str = VideoMode.FRAMES.value,
     start: str | None = None,
     end: str | None = None,
@@ -145,9 +181,12 @@ async def flow_generate_video(
 
     mode "frames": optional start and end frame (file path or media id); text-to-video
     when neither is given. mode "ingredients": refs are reference images.
-    resolution and duration apply to Omni only: omni-flash takes 4/6/8/10 s, omni-flash-1.2
-    any whole number of seconds from 3 to 15. size: download size as Flow labels it
-    (e.g. "1080p" upscaled from a 720p clip, "270p" GIF); default original.
+    model: "omni-flash-1.2" (default) or "veo-lite". omni-flash (Omni 1.1), veo-fast and
+    veo-quality are inactive: Flow withdrew them in December 2026.
+    duration: omni-flash-1.2 takes any whole number of seconds from 3 to 15; veo-lite 4, 6 or
+    8 (some accounts only offer 8). resolution (360p/720p) applies to Omni only.
+    size: download size as Flow labels it (e.g. "1080p" upscaled from a 720p clip, "270p"
+    GIF); default original.
     max_credits: refuse before submitting if Flow's stated price is higher.
     dry_run: return Flow's price without submitting (free); frames and refs are not
     uploaded for it, since they do not change the price.
@@ -454,6 +493,14 @@ async def flow_use_project(project_id: str, profile: str | None = None) -> dict[
 
 
 @server.tool()
+async def flow_credits(profile: str | None = None) -> dict[str, Any]:
+    """The account's Flow credit balance, read live (free)."""
+    name = _profile(profile)
+    async with Studio(name) as studio:
+        return {"profile": name, "credits": await studio.credits()}
+
+
+@server.tool()
 async def flow_status(profile: str | None = None, limit: int = 10) -> dict[str, Any]:
     """Default project, known projects, recent jobs and pacing/cooldown state."""
     name = _profile(profile)
@@ -474,7 +521,7 @@ async def flow_status(profile: str | None = None, limit: int = 10) -> dict[str, 
         "projects": [{"id": r["id"], "title": r["title"]} for r in store.projects(name)],
         "jobs": jobs,
         "pacing": Governor(store, name).status(),
-        # Flow reports its balance only when a video is submitted; this is the latest.
+        # Read live by flow_credits and after every clip; this is the latest.
         "flow_credits_last_seen": json.loads(store.get_setting(f"flow.credits.{name}") or "null"),
     }
 

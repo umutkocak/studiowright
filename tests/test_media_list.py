@@ -11,7 +11,7 @@ from typing import Any
 
 from studiowright.flow import batchexecute as be
 from studiowright.flow import replies as r
-from studiowright.flow.page import ReplyWatch, _rpcs
+from studiowright.flow.page import CHAT, ReplyWatch, _rpcs
 
 PROJECT = "00000000-0000-4000-8000-000000000001"
 OTHER_PROJECT = "00000000-0000-4000-8000-000000000002"
@@ -165,3 +165,17 @@ async def test_unwanted_replies_are_ignored() -> None:
     watch._cdp = FakeCdp(b"")  # type: ignore[assignment]
     watch._on_response(response_event("ngNC2"))
     assert watch._replies == {}
+
+
+async def test_the_agents_answer_is_collected_with_every_other_reply() -> None:
+    watch = ReplyWatch(page=None, rpcs=None)  # type: ignore[arg-type]
+    watch._cdp = FakeCdp(b'14\n[[1,["noop"]]]')  # type: ignore[assignment]
+    base = "https://x.clients6.google.com/v1/flowCreationAgent/streamCreationAgentChat/channel"
+    for number, query in enumerate(("VER=8&RID=1", "VER=8&RID=rpc&TYPE=xmlhttp&t=1")):
+        event = {"requestId": str(number), "response": {"url": f"{base}?{query}", "status": 200}}
+        watch._on_response(event)
+    assert list(watch._replies) == ["1"]
+    watch._on_end({"requestId": "1"}, True)
+    for task in watch._tasks:
+        await task
+    assert [rpc for rpc, _status, _text in watch.bodies] == [CHAT]

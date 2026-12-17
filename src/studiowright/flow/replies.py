@@ -16,6 +16,8 @@ IMAGE_URL_PREFIX = "https://flow-content.google/image/"
 VIDEO_URL_PREFIX = "https://flow-content.google/video/"
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _URL_UUID = re.compile(r"/(?:image|video)/([0-9a-f-]{36})")
+#: Since December 2026 records name their file by a serving token instead of a signed URL.
+_SERVED = re.compile(r"^https://(?:lh3\.googleusercontent|flow\.google)\.com/asb/[^=?]+")
 
 #: Video record status codes seen on the wire.
 STATUS_QUEUED = 6
@@ -53,21 +55,32 @@ class ImageResult:
     workflow_id: str | None = None
     #: Taken from the project's media list because Flow's own reply could not be read.
     recovered: bool = False
+    #: ``url`` serves Flow's re-encoded copy; the original's URL could not be had.
+    reencoded: bool = False
 
 
-def credit_balance(payload: Any) -> int | None:
-    """The credit balance a video submit reply reports after charging:
-    ``[null, <balance>, [[media, …]], [[record]]]``. None for any other shape."""
+def account_credits(payload: Any) -> int | None:
+    """The balance in an ``nzlxg`` reply, ``[<balance>, …]``; None for any other shape."""
     if (
         isinstance(payload, list)
-        and len(payload) >= 3
-        and payload[0] is None
-        and isinstance(payload[1], int | float)
-        and not isinstance(payload[1], bool)
-        and isinstance(payload[2], list)
+        and payload
+        and isinstance(payload[0], int | float)
+        and not isinstance(payload[0], bool)
     ):
-        return int(payload[1])
+        return int(payload[0])
     return None
+
+
+def served_url(url: str, kind: str) -> str | None:
+    """A full-size URL for a serving token (``…/asb/<token>``), None for any other URL.
+
+    What it serves is a copy Flow encodes on the fly, smaller than the original (a 2.7 MB
+    JPEG came as 0.7 MB), so it is only the way out when the original's URL is missing.
+    """
+    match = _SERVED.match(url)
+    if match is None:
+        return None
+    return match.group(0) + ("=mm,22,18" if kind == "video" else "=s0")
 
 
 def workflow_ids(payload: Any) -> dict[str, str]:
@@ -143,21 +156,29 @@ def upload_result(payload: Any) -> UploadResult:
 
 
 @dataclass(frozen=True)
-class VideoRecord:
-    workflow_id: str
+class MediaRecord:
+    """One image or clip, from the moment Flow accepts it."""
+
     media_id: str
+    workflow_id: str
     status: int | None
-    video_url: str | None
-    poster_url: str | None
+    #: Seconds since the epoch.
+    created: float | None = None
+    #: A URL in the record itself: signed (until December 2026) or a serving token's.
+    url: str | None = None
+    width: int | None = None
+    height: int | None = None
 
 
-def video_records(payload: Any, project_id: str | None = None) -> list[VideoRecord]:
-    """Records ``[media_id, project_id, workflow_id, …]`` in submit, poll or result replies.
+def media_records(payload: Any, project_id: str | None = None) -> list[MediaRecord]:
+    """Records ``[media_id, project_id, workflow_id, …, DETAILS, IMAGE, VIDEO]`` in submit,
+    poll or result replies.
 
-    ``media_id`` is the id inside signed URLs; ``workflow_id`` is the id of the clip's edit
-    route (measured 2026-10-10).
+    ``media_id`` is the id the grid and signed URLs use; ``workflow_id`` is the id of the
+    edit route (measured 2026-10-10). Clips always came this way; images do since December
+    2026, when their single held reply (``ogiZ0b``) became a submit and polls.
     """
-    found: dict[str, VideoRecord] = {}
+    found: dict[str, MediaRecord] = {}
     for node in walk(payload):
         if not (
             isinstance(node, list)
@@ -169,13 +190,25 @@ def video_records(payload: Any, project_id: str | None = None) -> list[VideoReco
             continue
         if project_id and node[1] != project_id:
             continue
-        status = None
+        status = created = None
         details = node[5] if isinstance(node[5], list) else []
+        if details:
+            created = _stamp(details[0])
         if len(details) > 8 and isinstance(details[8], list) and details[8]:
             status = details[8][0] if isinstance(details[8][0], int) else None
-        video_url = next((s for s in strings(node) if s.startswith(VIDEO_URL_PREFIX)), None)
-        poster_url = next((s for s in strings(node) if s.startswith(IMAGE_URL_PREFIX)), None)
-        found[node[0]] = VideoRecord(node[2], node[0], status, video_url, poster_url)
+        clip = len(node) > 7 and isinstance(node[7], list)
+        prefix = VIDEO_URL_PREFIX if clip else IMAGE_URL_PREFIX
+        urls = [text for text in strings(node) if text.startswith(prefix)] or [
+            text for text in strings(node) if _SERVED.match(text)
+        ]
+        width = height = None
+        block = node[6] if len(node) > 6 and isinstance(node[6], list) else []
+        for pair in block:
+            if isinstance(pair, list) and len(pair) == 2 and all(type(n) is int for n in pair):
+                width, height = pair
+        found[node[0]] = MediaRecord(
+            node[0], node[2], status, created, urls[0] if urls else None, width, height
+        )
     return list(found.values())
 
 

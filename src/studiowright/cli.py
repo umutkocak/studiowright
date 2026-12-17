@@ -19,7 +19,10 @@ from playwright.async_api import Error as PlaywrightError
 from studiowright import __version__, chrome, paths
 from studiowright.flow.options import (
     COUNTS,
+    IMAGE_RESOLUTIONS,
     RESOLUTIONS,
+    RETIRED,
+    THINKING_LEVELS,
     Aspect,
     ImageModel,
     ImageOptions,
@@ -29,6 +32,7 @@ from studiowright.flow.options import (
     VideoOptions,
 )
 from studiowright.flow.page import FlowError
+from studiowright.flow.rpc import NotSignedIn
 from studiowright.music.options import (
     AudioFormat,
     ChatRequest,
@@ -53,7 +57,14 @@ def _run(make: Callable[[Studio], Awaitable[Any]], profile: str) -> Any:
 
     try:
         return asyncio.run(main())
-    except (FlowError, CoolingDown, OptionError, FileNotFoundError, ValueError) as exc:
+    except (
+        FlowError,
+        NotSignedIn,
+        CoolingDown,
+        OptionError,
+        FileNotFoundError,
+        ValueError,
+    ) as exc:
         raise click.ClickException(str(exc)) from exc
     except chrome.ChromeError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -320,6 +331,16 @@ def upload(obj: dict[str, str], files: tuple[str, ...], project: str | None, as_
     multiple=True,
     help="Reference image: a file path or a Flow media id. Repeatable.",
 )
+@click.option(
+    "--resolution",
+    type=click.Choice(list(IMAGE_RESOLUTIONS)),
+    help="What nano-banana-3 generates; default 2k.",
+)
+@click.option(
+    "--thinking",
+    type=click.Choice(list(THINKING_LEVELS)),
+    help="nano-banana-3 (default medium) and nano-banana-2.1 (default high).",
+)
 @click.option("--project", help="Project id; defaults to the default project.")
 @click.option("--out", type=click.Path(file_okay=False, path_type=Path), help="Output folder.")
 @click.option(
@@ -335,6 +356,8 @@ def image(
     aspect: str,
     count: str,
     refs: tuple[str, ...],
+    resolution: str | None,
+    thinking: str | None,
     project: str | None,
     out: Path | None,
     size: str | None,
@@ -342,7 +365,7 @@ def image(
 ) -> None:
     """Generate images from PROMPT."""
     try:
-        options = ImageOptions.build(model, aspect, int(count))
+        options = ImageOptions.build(model, aspect, int(count), resolution, thinking)
     except OptionError as exc:
         raise click.BadParameter(str(exc)) from exc
     request = ImageRequest(prompt, options, refs, project, out, size)
@@ -354,8 +377,9 @@ def image(
 @click.option(
     "--model",
     type=click.Choice(VIDEO_MODELS),
-    default=VideoModel.OMNI_FLASH.value,
+    default=VideoOptions().model.value,
     show_default=True,
+    help=f"Inactive (withdrawn by Flow): {', '.join(m.value for m in RETIRED)}.",
 )
 @click.option(
     "--mode",
@@ -382,7 +406,7 @@ def image(
     type=int,
     default=8,
     show_default=True,
-    help="Seconds; Omni only: 4/6/8/10 on omni-flash, 3-15 on omni-flash-1.2.",
+    help="Seconds: 3-15 on omni-flash-1.2; 4, 6 or 8 on veo-lite where the account offers it.",
 )
 @click.option(
     "--count", type=click.Choice([str(c) for c in COUNTS]), default="1", show_default=True
@@ -935,14 +959,9 @@ def jobs(obj: dict[str, str], limit: int) -> None:
 @main.command()
 @click.pass_obj
 def credits(obj: dict[str, str]) -> None:
-    """Credit balances: Flow (as of the last video) and Flow Music (live)."""
-    seen = Store().get_setting(f"flow.credits.{obj['profile']}")
-    if seen:
-        flow = json.loads(seen)
-        when = time.strftime("%m-%d %H:%M", time.localtime(flow["at"]))
-        click.echo(f"Flow: {flow['credits']} credits (after the video at {when})")
-    else:
-        click.echo("Flow: unknown until the next video (Flow reports it on submit)")
+    """Credit balances of Flow and Flow Music, read live (free)."""
+    balance = _run(lambda studio: studio.credits(), obj["profile"])
+    click.echo(f"Flow: {'unknown' if balance is None else balance} credits")
     music = _run(lambda studio: studio.music_library(0), obj["profile"])
     click.echo(f"Flow Music: {music['credits_remaining']} credits ({music['plan']})")
 

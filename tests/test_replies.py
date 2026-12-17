@@ -93,18 +93,47 @@ def video_record(status: int, with_url: bool) -> list:
     return [CLIP, PROJECT, CLIP_WF, None, None, details, None, media_info]
 
 
-def test_video_records_track_status_and_urls() -> None:
-    queued = r.video_records([None, 120, [[CLIP, PROJECT]], [[video_record(6, False)]]])
-    assert [(v.media_id, v.status, v.video_url) for v in queued] == [(CLIP, 6, None)]
-    done = r.video_records([[video_record(3, True)]], project_id=PROJECT)
+def served_record(media_id: str, status: int, size: list[int] | None) -> list:
+    """An image's record as Flow sends it since December 2026 (captured 2026-12-17)."""
+    details = [[1_797_498_806, 673_660_000], None, None, None, None, None, ["prompt"], None]
+    details += [[status], 1]
+    file = [None, 1824015312, None, None, None, None, None, "prompt", 38]
+    if size is None:
+        return [media_id, PROJECT, WF, None, None, details, [file]]
+    details += [SERVED, None, None, 2_737_280]
+    return [media_id, PROJECT, WF, None, None, details, [file, None, size, None, None, [SERVED]]]
+
+
+SERVED = "https://lh3.googleusercontent.com/asb/AEOJRHfEdZnf_eHS-w"
+
+
+def test_media_records_follow_a_clip_from_queue_to_signed_url() -> None:
+    queued = r.media_records([None, 120, [[CLIP, PROJECT]], [[video_record(6, False)]]])
+    assert [(v.media_id, v.status, v.url) for v in queued] == [(CLIP, 6, None)]
+    done = r.media_records([[video_record(3, True)]], project_id=PROJECT)
     assert done[0].status == r.STATUS_DONE
-    assert done[0].video_url and done[0].video_url.startswith(r.VIDEO_URL_PREFIX)
+    assert done[0].url and done[0].url.startswith(r.VIDEO_URL_PREFIX)
     assert done[0].workflow_id == CLIP_WF
 
 
-def test_video_records_filter_by_project() -> None:
+def test_media_records_follow_an_image_to_its_serving_token() -> None:
+    queued = r.media_records([[served_record(IMG, 6, None)]], PROJECT)[0]
+    assert (queued.status, queued.url, queued.width) == (r.STATUS_QUEUED, None, None)
+    done = r.media_records([[served_record(IMG, 3, [2720, 1530])], 52], PROJECT)[0]
+    assert (done.status, done.url, done.width, done.height) == (3, SERVED, 2720, 1530)
+    assert done.created == 1_797_498_806 + 0.67366
+
+
+def test_served_url_asks_for_the_full_size_and_ignores_other_urls() -> None:
+    assert r.served_url(f"{SERVED}=s512-rw", "image") == f"{SERVED}=s0"
+    assert r.served_url(SERVED, "video") == f"{SERVED}=mm,22,18"
+    assert r.served_url(image_url(IMG), "image") is None
+    assert r.served_url("https://evil.example/asb/x", "image") is None
+
+
+def test_media_records_filter_by_project() -> None:
     assert (
-        r.video_records(
+        r.media_records(
             [[video_record(3, True)]], project_id="00000000-0000-0000-0000-000000000000"
         )
         == []
@@ -133,10 +162,8 @@ def test_workflow_ids_from_records() -> None:
     assert r.workflow_ids([[video_record(3, True)]]) == {CLIP: CLIP_WF}
 
 
-def test_credit_balance_from_a_video_submit_reply() -> None:
-    from studiowright.flow.replies import credit_balance
-
-    assert credit_balance([None, 427, [["media", "project"]], [["record"]]]) == 427
-    assert credit_balance([None, True, []]) is None
-    assert credit_balance(["x", 5, []]) is None
-    assert credit_balance({"credits": 5}) is None
+def test_account_credits() -> None:
+    assert r.account_credits([3757, 8, 9, 3, None, 3757, [1797635976, 532000000]]) == 3757
+    assert r.account_credits([True, 1]) is None
+    assert r.account_credits([]) is None
+    assert r.account_credits({"credits": 5}) is None

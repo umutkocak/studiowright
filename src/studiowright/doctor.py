@@ -12,14 +12,17 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 
-from playwright.async_api import Page
+from playwright.async_api import Locator, Page
 
 from studiowright import paths
 from studiowright.flow import selectors as s
 from studiowright.flow.options import (
     COUNTS,
+    LEAVING,
+    RETIRED,
     Aspect,
     ImageModel,
+    ImageOptions,
     VideoModel,
     VideoOptions,
     count_pattern,
@@ -107,19 +110,40 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
         await page.keyboard.press("Escape")
         await page.wait_for_timeout(250)
 
+    direct = await flow.direct()
+
+    async def image_pane() -> Locator:
+        if direct:
+            await flow._enter_command(s.MODE_IMAGE)
+        pane = await flow._settings_pane()
+        if not direct:
+            await flow._radio(pane, icon=s.MODE_IMAGE)
+        return pane
+
+    async def video_pane() -> Locator:
+        if direct:
+            await flow._enter_command(s.MODE_VIDEO)
+        pane = await flow._settings_pane()
+        if not direct:
+            await flow._radio(pane, icon=s.MODE_VIDEO)
+        return pane
+
     async def prompt_box() -> str:
+        if direct:
+            await flow._enter_command(s.MODE_IMAGE)
         await need(s.COMPOSER, "the prompt text field")
         await need(s.SUBMIT, "the generate button")
         # The picker button is there in image mode; a video "frames" box has start/end slots.
         await page.locator(s.PICKER_OPEN).first.click(timeout=5000)
         await need(s.PICKER_SEARCH, "the media picker's search field")
+        await need(s.PICKER_UPLOAD, "the media picker's upload button")
         await close_popups()
-        return "text field, generate button, media picker with search"
+        layout = "direct layout (slash commands)" if direct else "classic layout"
+        return f"{layout}: text field, generate button, media picker with search and upload"
 
-    async def offered_models(mode_icon: str) -> dict[str, str]:
+    async def offered_models(open_pane: Callable[[], Awaitable[Locator]]) -> dict[str, str]:
         """Each entry's model name and its caption (e.g. when Flow retires the model)."""
-        pane = await flow._settings_pane()
-        await flow._radio(pane, icon=mode_icon)
+        pane = await open_pane()
         await pane.locator(s.MODEL_MENU_BUTTON).first.click()
         items = page.locator(s.MENU_ITEM)
         await items.first.wait_for(state="visible", timeout=5000)
@@ -135,27 +159,30 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
         return offered
 
     async def image_options() -> str:
-        pane = await flow._settings_pane()
-        await flow._radio(pane, icon=s.MODE_IMAGE)
+        pane = await image_pane()
         radios = pane.locator(s.RADIO)
         aspect_btn = pane.locator(s.ASPECT_MENU_BUTTON)
         if await aspect_btn.count():
             await aspect_btn.first.click()
             entries = page.locator(s.MENU_ITEM_RADIO)
             await entries.first.wait_for(state="visible", timeout=5000)
-            offered_aspects = [await entries.nth(i).inner_text() for i in range(await entries.count())]
+            offered_aspects = await entries.all_inner_texts()
             await page.keyboard.press("Escape")
             await page.wait_for_timeout(150)
             missing = [
                 aspect.value
                 for aspect in Aspect
-                if not any(re.match(rf"^\s*{re.escape(aspect.value)}(?!\d)", text) for text in offered_aspects)
+                if not any(
+                    re.match(rf"^\s*{re.escape(aspect.value)}(?!\d)", text)
+                    for text in offered_aspects
+                )
             ]
         else:
             missing = [
                 aspect.value
                 for aspect in Aspect
-                if not await radios.filter(
+                if aspect.icon
+                and not await radios.filter(
                     has=page.locator(f"mat-icon:text-is('{aspect.icon}')")
                 ).count()
             ]
@@ -167,30 +194,62 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
             raise FlowError(f"image options missing: {', '.join(missing)}")
         return f"{len(Aspect)} aspects, 1-{max(COUNTS)} images"
 
-    async def models(mode_icon: str, wanted: list[str]) -> str | tuple[str, str]:
-        offered = await offered_models(mode_icon)
-        missing = missing_labels(list(offered), wanted)
-        notes = [f"{name}: {note}" for name, note in offered.items() if note and name in wanted]
+    async def nano_banana_3() -> str | tuple[str, str]:
+        await flow.apply_image_options(ImageOptions.build(ImageModel.NANO_BANANA_3))
+        pane = await image_pane()
+        levels = await pane.locator(s.THINKING_RADIO).count()
+        sizes = await pane.locator(s.RADIO).filter(has_text=re.compile(r"^\s*[12]k\s*$")).count()
+        await close_popups()
+        if levels != 3 or sizes != 2:
+            return WARN, "this account offers no 1k/2k or no thinking level for Nano Banana 3"
+        return "1k/2k and three thinking levels"
+
+    async def models(
+        open_pane: Callable[[], Awaitable[Locator]], known: Sequence[ImageModel | VideoModel]
+    ) -> str | tuple[str, str]:
+        offered = await offered_models(open_pane)
+        missing = missing_labels(
+            list(offered), [m.label for m in known if m not in RETIRED and m not in LEAVING]
+        )
         problems = [f"not offered on this account: {', '.join(missing)}"] if missing else []
+        back = [
+            m.value for m in known if m in RETIRED and not missing_labels([*offered], [m.label])
+        ]
+        if back:
+            problems.append(f"inactive in StudioWright but offered here: {', '.join(back)}")
+        new = [
+            name
+            for name in offered
+            if not any(re.search(re.escape(m.label) + r"\s*$", name) for m in known)
+        ]
+        if new:
+            problems.append(f"new in Flow, unknown to StudioWright: {', '.join(new)}")
+        notes = [f"{name}: {note}" for name, note in offered.items() if note]
         if notes:
             problems.append("Flow notes " + "; ".join(notes))
         if problems:
             return WARN, ". ".join(problems)
-        return f"all {len(wanted)} offered"
+        return f"offered: {', '.join(offered)}"
 
     async def video_options() -> str | tuple[str, str]:
-        # Sets the default clip options (frames, Omni, 16:9, 720p, 8 s, x1) and reads the price.
+        # Sets the default clip options (Omni 1.2, 16:9, 720p, 8 s, x1) and reads the price.
         price = await flow.apply_video_options(VideoOptions())
         if price is None:
             return WARN, "options set, but the credit price could not be read"
-        return f"modes, Omni options and the price ({price} credits for the default clip)"
+        return f"aspect, resolution, length slider and the price ({price} credits for 8 s at 720p)"
 
-    async def omni_1_2() -> str | tuple[str, str]:
-        options = VideoOptions.build("omni-flash-1.2", "frames", "16:9", "720p", 8, 1)
-        price = await flow.apply_video_options(options)
-        if price is None:
-            return WARN, "the 8 s length was set, but the credit price could not be read"
-        return f"the length slider and the price ({price} credits for 8 s at 720p)"
+    async def frames() -> str:
+        price = await flow.apply_video_options(VideoOptions(), frames=True)
+        slots = await page.locator(s.EMPTY_SLOT).count()
+        if slots < 2:
+            raise FlowError(f"the prompt box shows {slots} empty frame slots instead of 2")
+        return f"start and end slots ({price} credits for the default clip)"
+
+    async def balance() -> str | tuple[str, str]:
+        credits = await flow.credits()
+        if credits is None:
+            return WARN, "Flow's credit balance was not readable"
+        return f"{credits} credits"
 
     async def grid() -> str | tuple[str, str]:
         await page.evaluate(SCROLL_TOP_JS, s.GRID_SCROLLER)
@@ -213,12 +272,6 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
             raise FlowError(f"the tile menu has no {' or '.join(missing)} entry")
         return f"{len(tiles)} tiles shown; tile menu has add to prompt, animate, download"
 
-    async def upload_menu() -> str:
-        await page.locator(s.TOOLBAR_ADD).first.click()
-        await need(s.MENU_UPLOAD, "the add menu's upload entry")
-        await close_popups()
-        return "the toolbar's add menu offers upload"
-
     media_id: str | None = None
 
     async def media_list() -> str | tuple[str, str]:
@@ -234,14 +287,15 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
     async def edit_view() -> str | tuple[str, str]:
         if media_id is None:
             return WARN, "no image in the project; the edit view was not checked"
+        _record, urls = await flow.medium(media_id)
         try:
-            urls = await flow.edit_view_urls(media_id)
+            await page.goto(f"{flow.url}/edit/{media_id}", wait_until="domcontentloaded")
             await need(s.EDIT_DOWNLOAD, "the edit view's download button", 15)
             await need(s.EDIT_TITLE, "the edit view's title field")
         finally:
             await flow.reload()
         if "image" not in urls:
-            raise FlowError("the edit view's replies carried no signed image URL")
+            raise FlowError("Flow's record of the image carried no signed URL")
         return "download button, title field and a signed URL"
 
     async def step(name: str, probe: Probe) -> None:
@@ -251,12 +305,13 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
     await flow.reset()
     await step("image options", image_options)  # also leaves the prompt box in image mode
     await step("prompt box", prompt_box)
-    await step("image models", lambda: models(s.MODE_IMAGE, [m.label for m in ImageModel]))
+    await step("Nano Banana 3 options", nano_banana_3)
+    await step("image models", lambda: models(image_pane, list(ImageModel)))
     await step("video options and price", video_options)
-    await step("Omni 1.2 options and price", omni_1_2)
-    await step("video models", lambda: models(s.MODE_VIDEO, [m.label for m in VideoModel]))
+    await step("video frames", frames)
+    await step("video models", lambda: models(video_pane, list(VideoModel)))
     await flow.reset()
     await step("grid and tile menu", grid)
-    await step("upload menu", upload_menu)
+    await step("credit balance", balance)
     await step("media list", media_list)
     await step("edit view", edit_view)

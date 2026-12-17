@@ -4,6 +4,8 @@ A batch file is JSON Lines (one job per line) or a JSON list. Each job is an obj
 
     {"id": "shot-01", "kind": "image", "prompt": "...", "model": "nano-banana-2.1",
      "aspect": "16:9", "count": 1, "refs": ["a.png"], "size": "2K"}
+    {"id": "shot-02", "kind": "image", "prompt": "...", "model": "nano-banana-3",
+     "resolution": "2k", "thinking": "high"}
     {"id": "shot-01-clip", "kind": "video", "prompt": "...", "start": "shot-01",
      "resolution": "720p", "duration": 8, "size": "1080p"}
     {"id": "bed", "kind": "music", "sound": "calm piano underscore", "length": "1:30"}
@@ -50,6 +52,8 @@ IMAGE_KEYS = {
     "size",
     "out",
     "name",
+    "resolution",
+    "thinking",
 }
 MUSIC_KEYS = {
     "id",
@@ -72,11 +76,10 @@ MUSIC_KEYS = {
     "format",
     "out",
 }
-VIDEO_KEYS = IMAGE_KEYS | {
+VIDEO_KEYS = (IMAGE_KEYS - {"thinking"}) | {
     "mode",
     "start",
     "end",
-    "resolution",
     "duration",
     "max_credits",
     "start_name",
@@ -165,6 +168,8 @@ def build_request(
             job.get("model", ImageOptions().model.value),
             job.get("aspect", "16:9"),
             int(job.get("count", 1)),
+            job.get("resolution"),
+            job.get("thinking"),
         )
         return ImageRequest(job["prompt"], options, refs, job.get("project"), out, job.get("size"))
     options = VideoOptions.build(

@@ -86,7 +86,7 @@ async def test_generation_persists_before_download_and_keeps_ids_on_failure(
         assert result["media_ids"] == [FIRST]
         if failure == "wait":
             raise FlowError("wait failed")
-        return [VideoClip(FIRST, "url", None)]
+        return [VideoClip(FIRST, "url")]
 
     flow.generate_video = generate_video
     flow.generate_images = AsyncMock(return_value=[replies.ImageResult(FIRST, "url")])
@@ -157,15 +157,19 @@ def watched_flow(monkeypatch):
             clock[0] += 1
             assert batches, "generation did not consume the completed clips"
             rpc, payload = batches.pop(0)
-            self.bodies.append(
-                (flow_page.VIDEO_SUBMIT_RPCS[0] if rpc == "submit" else "poll", 200, payload)
-            )
+            self.bodies.append(("eb1hJf" if rpc == "submit" else "poll", 200, payload))
 
     monkeypatch.setattr(flow_page, "ReplyWatch", Watch)
     monkeypatch.setattr(flow_page.be, "parse_reply", lambda text, _: text)
     flow = FlowPage(SimpleNamespace(), PROJECT)
     monkeypatch.setattr(flow, "_type_and_submit", AsyncMock())
+    monkeypatch.setattr(flow, "credits", AsyncMock(return_value=41))
+    monkeypatch.setattr(flow, "medium", AsyncMock(side_effect=original))
     return flow, batches
+
+
+async def original(media_id):
+    return None, {"video": f"https://flow-content.google/video/{media_id}?Signature=fresh"}
 
 
 @pytest.mark.parametrize("callback", ["record", "raises", "omitted"])
@@ -186,11 +190,54 @@ async def test_video_callback_runs_on_new_accepted_ids_and_is_optional(
 
     kwargs = {} if callback == "omitted" else {"on_ids": on_ids}
     clips = await flow.generate_video("test", 600, **kwargs)
-    assert [clip.media_id for clip in clips] == [FIRST, SECOND]
-    assert snapshots == ([] if callback == "omitted" else [[SECOND], [FIRST, SECOND]])
+    # In the order Flow accepted them, each with the original's fresh URL.
+    assert [clip.media_id for clip in clips] == [SECOND, FIRST]
+    assert all(clip.url.endswith("fresh") and not clip.reencoded for clip in clips)
+    assert flow.credits_left == 41
+    assert snapshots == ([] if callback == "omitted" else [[SECOND], [SECOND, FIRST]])
     assert remaining == ([] if callback == "omitted" else [3, 1])
     if callback == "raises":
         assert "observer failed" in caplog.text
+
+
+async def test_a_missing_original_falls_back_to_flows_copy(watched_flow, monkeypatch):
+    flow, _ = watched_flow
+    monkeypatch.setattr(flow, "medium", AsyncMock(return_value=(None, {})))
+    monkeypatch.setattr(flow_page.asyncio, "sleep", AsyncMock())
+    served = replies.MediaRecord(FIRST, SECOND, 3, url="https://flow.google.com/asb/tok=s512")
+    assert await flow.file_url(served, "image") == ("https://flow.google.com/asb/tok=s0", True)
+    with pytest.raises(FlowError, match="is done, but Flow gave no URL"):
+        await flow.file_url(replies.MediaRecord(FIRST, SECOND, 3), "image")
+
+
+async def test_refusal_in_the_agents_answer_is_reported(watched_flow):
+    flow, batches = watched_flow
+    batches[:] = []
+
+    async def wait(self, _):
+        self.bodies.append((flow_page.CHAT, 200, '["x",["PUBLIC_ERROR_UNUSUAL_ACTIVITY"]]'))
+
+    flow_page.ReplyWatch.wait = wait
+    with pytest.raises(flow_page.UnusualActivity, match="PUBLIC_ERROR_UNUSUAL_ACTIVITY"):
+        await flow.generate_video("test", 600)
+
+
+async def test_an_answer_without_a_job_does_not_wait_for_the_timeout(watched_flow, monkeypatch):
+    flow, batches = watched_flow
+    batches[:] = []
+    clock = [0]
+    monkeypatch.setattr(flow_page, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(flow, "_failure_reason", AsyncMock(return_value=": policy"))
+
+    async def wait(self, _):
+        if not self.bodies:
+            self.bodies.append((flow_page.CHAT, 200, "[[1,[]]]"))
+        clock[0] += 10
+
+    flow_page.ReplyWatch.wait = wait
+    with pytest.raises(flow_page.GenerationRefused, match="started no clip: policy"):
+        await flow.generate_video("test", 600)
+    assert clock[0] < 100
 
 
 async def test_video_ids_are_reported_even_when_url_wait_times_out(watched_flow):

@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from studiowright import batch as b
-from studiowright.studio import ImageRequest, VideoRequest
+from studiowright.studio import ImageRequest, VideoRequest, already_at
 
 
 def write(tmp_path: Path, jobs: list[dict[str, Any]]) -> Path:
@@ -107,3 +107,23 @@ def test_batch_file_with_a_bom_and_non_ascii_paths(tmp_path: Path) -> None:
     request = b.build_request(jobs[0], {}, folder)
     assert isinstance(request, VideoRequest)
     assert request.start == str(folder / "kare.png")
+
+
+def test_nano_banana_3_options_in_a_batch(tmp_path: Path) -> None:
+    job = {"kind": "image", "prompt": "x", "model": "nano-banana-3", "aspect": "21:9"}
+    path = write(tmp_path, [job | {"resolution": "1k", "thinking": "high"}])
+    request = b.build_request(b.load_jobs(path)[0], {}, tmp_path)
+    assert isinstance(request, ImageRequest)
+    options = request.options
+    assert (options.resolution, options.thinking, options.aspect.value) == ("1k", "high", "21:9")
+    write(tmp_path, [{"kind": "video", "prompt": "x", "thinking": "high"}])
+    with pytest.raises(b.BatchError, match="thinking"):
+        b.load_jobs(path)
+
+
+def test_an_image_that_is_already_large_enough_is_not_upscaled() -> None:
+    assert already_at("2K", 2720, 1530) and already_at("2k", 1530, 2720)
+    assert not already_at("2K", 1376, 768)
+    assert not already_at("4K", 2720, 1530)
+    assert not already_at("2K", None, None)
+    assert not already_at("1080p", 2720, 1530)

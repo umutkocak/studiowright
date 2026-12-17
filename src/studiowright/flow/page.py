@@ -24,23 +24,43 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from studiowright.browser import ChromeSession, DownloadCatcher, ensure_rendering
 from studiowright.flow import batchexecute as be
-from studiowright.flow import replies
+from studiowright.flow import replies, rpc
 from studiowright.flow import selectors as s
-from studiowright.flow.options import Aspect, ImageOptions, VideoOptions, count_pattern, duration_pattern
+from studiowright.flow.options import (
+    DEFAULT_DURATION,
+    LEAVING,
+    THINKING_LEVELS,
+    Aspect,
+    ImageModel,
+    ImageOptions,
+    VideoMode,
+    VideoModel,
+    VideoOptions,
+    count_pattern,
+    duration_pattern,
+)
 from studiowright.pacing import env_seconds
 
 log = logging.getLogger("studiowright.flow")
 
 FLOW_ROOT = "https://flow.google.com/"
+#: The image reply until December 2026: one held answer with every image in it.
 IMAGE_RPC = "ogiZ0b"
 #: The project's media list, loaded with the project page.
 LIST_RPC = "Zzl0ze"
 #: Server and local clocks may differ a little when telling new media from old.
 CLOCK_SLACK_S = 120
 UPLOAD_RPC = "maseQ"
-VIDEO_SUBMIT_RPCS = ("YhhmEf", "eb1hJf", "MZZa6b", "nprQif")
-VIDEO_STATUS_RPCS = ("jwpduf", "as29s")
+#: Submits of the classic layout: images, then text / start frame / ingredients / start+end.
+SUBMIT_RPCS = ("Z9cAtf", IMAGE_RPC, "YhhmEf", "eb1hJf", "MZZa6b", "nprQif")
 UNUSUAL = "UNUSUAL_ACTIVITY"
+#: The direct layout submits through the agent's chat channel instead of an RPC; its answer
+#: stream is collected under this name.
+CHAT = "agent-chat"
+_CHAT_STREAM = re.compile(r"/flowCreationAgent/\w+/channel\?.*\bTYPE=xmlhttp\b")
+_REASON = re.compile(r"\b(?:[A-Z]+_)*(?:ERROR|UNUSUAL)_[A-Z_]+\b")
+#: Flow lists an accepted job within seconds of that answer.
+CHAT_GRACE_S = 60
 
 
 class FlowError(RuntimeError):
@@ -81,8 +101,9 @@ class AssetNotFound(FlowError):
 class VideoClip:
     media_id: str
     url: str
-    poster_url: str | None
     workflow_id: str | None = None
+    #: ``url`` serves Flow's re-encoded copy; the original's URL could not be had.
+    reencoded: bool = False
 
 
 #: How long Flow may upscale before the sized download begins.
@@ -161,11 +182,15 @@ async ([selector, scrollerSelector, hint]) => {
 """
 
 
-#: A grid tile's title (Flow names each medium), without icon ligatures or the ellipsis.
+#: A grid tile's title (Flow names each medium): the tile's label or, on older grids, its text
+#: without icon ligatures or the ellipsis.
 TILE_TITLE_JS = r"""
 (img) => {
   const tile = img.closest('flow-image-tile, flow-video-tile');
   if (!tile) return null;
+  const holder = tile.closest('flow-grid-tile-container');
+  const label = holder && holder.getAttribute('aria-label');
+  if (label) return label.trim();
   const copy = tile.cloneNode(true);
   copy.querySelectorAll('mat-icon, img').forEach((e) => e.remove());
   const text = copy.textContent.replace(/\s+/g, ' ').replace(/…$/, '').trim();
@@ -183,9 +208,10 @@ GRID_TILES_JS = r"""
     const id = holder && holder.getAttribute('data-media-id');
     if (!id || seen.has(id)) return [];
     seen.add(id);
+    const label = tile.closest('flow-grid-tile-container')?.getAttribute('aria-label')?.trim();
     const copy = tile.cloneNode(true);
     copy.querySelectorAll('mat-icon, img').forEach((e) => e.remove());
-    const title = copy.textContent.replace(/\s+/g, ' ').replace(/…$/, '').trim() || null;
+    const title = label || copy.textContent.replace(/\s+/g, ' ').replace(/…$/, '').trim() || null;
     return [[id, tile.tagName.toLowerCase() === 'flow-video-tile' ? 'video' : 'image', title]];
   });
 }
@@ -218,7 +244,7 @@ class ReplyWatch:
 
     def __init__(self, page: Page, rpcs: Sequence[str] | None) -> None:
         self.page = page
-        #: None means every batchexecute reply.
+        #: None means every batchexecute reply, and the agent's answers (``CHAT``).
         self.rpcs = set(rpcs) if rpcs is not None else None
         self.bodies: list[tuple[str, int, str]] = []
         self.unreadable: list[str] = []
@@ -231,7 +257,10 @@ class ReplyWatch:
         return self.rpcs is None or rpc in self.rpcs
 
     def _on_response(self, event: dict[str, Any]) -> None:
-        rpcs = [rpc for rpc in _rpcs(event["response"]["url"]) if self._wanted(rpc)]
+        url = event["response"]["url"]
+        rpcs = [rpc for rpc in _rpcs(url) if self._wanted(rpc)]
+        if self.rpcs is None and _CHAT_STREAM.search(url):
+            rpcs = [CHAT]
         if not rpcs:
             return
         reply = _Reply(rpcs, event["response"]["status"])
@@ -353,37 +382,68 @@ class FlowPage:
 
     # --- page state -------------------------------------------------------------------
     async def ready(self, timeout_s: float = 30) -> None:
-        try:
-            await self._leave_agent_mode(timeout_s)
-            await self.page.locator(s.READY).first.wait_for(
-                state="visible", timeout=timeout_s * 1000
-            )
-        except Exception as exc:
-            raise FlowError(
-                f"the Flow project did not become ready ({self.page.url}); "
-                "is the profile signed in?"
-            ) from exc
-        await self.clear_blockers()
-
-    async def _leave_agent_mode(self, timeout_s: float) -> None:
-        """Close the agent panel and leave agent mode, where the account has them."""
-        ready = self.page.locator(s.READY).first
-        for _ in range(int(timeout_s * 2)):
-            if await ready.is_visible():
+        """Wait for a prompt box StudioWright can drive, in either layout."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            await self.clear_blockers()
+            if await self._shown(s.SETTINGS_BUTTON):
                 return
-            for selector in (s.AGENT_PANEL_CLOSE, s.AGENT_CHIP_ON):
-                button = self.page.locator(selector).first
-                if await button.count() and await button.is_visible():
-                    await button.click()
-                    await self.page.wait_for_timeout(500)
-            await self.page.wait_for_timeout(500)
+            if await self.direct() and await self._shown(s.COMPOSER):
+                return
+            # The classic layout hides its settings button while its agent is on.
+            for selector in (s.AGENT_PANEL_CLOSE, s.AGENT_ON):
+                if await self._shown(selector):
+                    await self.page.locator(selector).first.click()
+            if time.monotonic() > deadline:
+                raise FlowError(
+                    f"the Flow project did not become ready ({self.page.url}); "
+                    "is the profile signed in?"
+                )
+            await asyncio.sleep(0.25)
+
+    async def _shown(self, selector: str) -> bool:
+        element = self.page.locator(selector).first
+        return bool(await element.count()) and await element.is_visible()
 
     async def clear_blockers(self) -> None:
         for selector in (s.COOKIE_REJECT, s.DIALOG_CLOSE):
-            button = self.page.locator(selector).first
-            if await button.count() and await button.is_visible():
-                await button.click()
+            if await self._shown(selector):
+                await self.page.locator(selector).first.click()
                 await self.page.wait_for_timeout(300)
+        for _ in range(8):  # a feature tour has several steps
+            if not await self._shown(s.TOUR_BUTTON):
+                break
+            await self.page.locator(s.TOUR_BUTTON).last.click()
+            await self.page.wait_for_timeout(400)
+
+    async def direct(self) -> bool:
+        """True in the direct layout, where the prompt box belongs to Flow's agent unless a
+        slash command is set."""
+        return bool(await self.page.locator(s.DIRECT_BOX).count())
+
+    async def _command(self, icon: str | None = None) -> bool:
+        """Whether the direct layout's box holds a command (the one with ``icon``)."""
+        return await self._shown(s.COMMAND_CHIP + (s.icon(icon) if icon else ""))
+
+    async def _enter_command(self, icon: str) -> None:
+        """Direct layout: put ``/image``, ``/video`` or ``/animate`` in the prompt box."""
+        if await self._command(icon):
+            return
+        if await self._command():
+            await self.page.locator(s.COMMAND_REMOVE).first.click()
+            await self.page.wait_for_timeout(250)
+        await self.page.locator(s.COMPOSER).first.click()
+        await self.page.keyboard.press("Control+A")
+        await self.page.keyboard.press("Backspace")
+        await self.page.keyboard.type("/")
+        option = self.page.locator(s.COMMAND_OPTION + s.icon(icon)).first
+        try:
+            await option.wait_for(state="visible", timeout=5000)
+            await option.click()
+            await self.page.locator(s.SETTINGS_BUTTON).first.wait_for(state="visible", timeout=5000)
+        except PlaywrightTimeout as exc:
+            raise FlowError(f"Flow's prompt box offers no direct command ({icon})") from exc
+        await self.page.wait_for_timeout(200)
 
     async def reload(self) -> None:
         await self.page.goto(self.url, wait_until="domcontentloaded")
@@ -408,17 +468,13 @@ class FlowPage:
             await self.reload()
 
     # --- settings ---------------------------------------------------------------------
-    async def chip_lines(self) -> list[str]:
-        text = await self.page.locator(s.READY).first.inner_text()
-        return [line.strip() for line in text.split("\n") if line.strip()]
-
     async def _settings_pane(self) -> Locator:
         pane = self.page.locator(s.SETTINGS_PANE)
         for _ in range(4):
             if await pane.count():
                 return pane.first
             await self.page.mouse.move(5, 5)
-            await self.page.locator(s.READY).first.click()
+            await self.page.locator(s.SETTINGS_BUTTON).first.click()
             try:
                 await pane.first.wait_for(state="visible", timeout=1500)
             except Exception:
@@ -437,12 +493,19 @@ class FlowPage:
         )
         if not await target.count():
             raise FlowError(f"Flow offers no option {icon or text!r} here")
-        radio = target.first
+        await self._check(target.first)
+
+    async def _check(self, radio: Locator) -> None:
         if await radio.get_attribute("aria-checked") != "true":
             await radio.click()
             await self.page.wait_for_timeout(150)
 
-    async def _model(self, pane: Locator, label: str) -> None:
+    async def _close_pane(self) -> None:
+        await self.page.keyboard.press("Escape")
+        await self.page.wait_for_timeout(250)
+
+    async def _model(self, pane: Locator, model: ImageModel | VideoModel) -> None:
+        label = model.label
         button = pane.locator(s.MODEL_MENU_BUTTON).first
         current = " ".join((await button.inner_text()).replace("arrow_drop_down", "").split())
         if current.endswith(label):
@@ -459,18 +522,24 @@ class FlowPage:
             await item.first.wait_for(state="visible", timeout=5000)
         except Exception as exc:
             await self.page.keyboard.press("Escape")
-            raise FlowError(f"the model {label!r} is not offered on this account") from exc
+            leaving = LEAVING.get(model)
+            hint = (
+                f"; Flow withdraws it on {leaving.on}, use {leaving.successor}" if leaving else ""
+            )
+            raise FlowError(f"the model {label!r} is not offered on this account{hint}") from exc
         await item.first.click()
         await self.page.wait_for_timeout(200)
 
     async def _duration(self, pane: Locator, seconds: int) -> None:
-        """Pick the clip length: a radio (Omni 1.1) or the slider (Omni 1.2, 3-15 s)."""
+        """Pick the clip length: a radio (Veo Lite, Omni 1.1) or the slider (Omni 1.2)."""
         if await pane.locator(s.RADIO).filter(has_text=duration_pattern(seconds)).count():
             await self._radio(pane, text=duration_pattern(seconds))
             return
         slider = pane.locator(s.DURATION_SLIDER).first
         if not await slider.count():
-            raise FlowError(f"Flow offers no {seconds} s duration here")
+            if seconds == DEFAULT_DURATION:
+                return  # Veo without a length choice makes 8 s clips
+            raise FlowError(f"this account offers no {seconds} s length for the model")
         shown = pane.locator(s.DURATION_VALUE).first
 
         async def current() -> int:
@@ -495,6 +564,8 @@ class FlowPage:
         video mode and older accounts still use radios."""
         menu_btn = pane.locator(s.ASPECT_MENU_BUTTON)
         if not await menu_btn.count():
+            if aspect.icon is None:
+                raise FlowError(f"Flow offers no aspect {aspect.value!r} here")
             await self._radio(pane, icon=aspect.icon)
             return
         button = menu_btn.first
@@ -512,29 +583,73 @@ class FlowPage:
         await item.first.click()
         await self.page.wait_for_timeout(200)
 
-    async def apply_image_options(self, options: ImageOptions) -> None:
-        lines = await self.chip_lines()
-        if (
-            len(lines) >= 3
-            and lines[0].endswith(options.model.label)
-            and lines[1] == options.aspect.icon
-            and lines[2] == f"x{options.count}"
-        ):
+    async def _preset(
+        self,
+        buttons: Locator,
+        what: str,
+        wanted: str | None,
+        default: str | None,
+        index: int | None,
+    ) -> None:
+        """Check a button of a group only some models and accounts have. Flow remembers the
+        last choice, so the model's preset is set again when nothing was asked for."""
+        value = wanted or default
+        if value is None:
             return
-        pane = await self._settings_pane()
-        await self._radio(pane, icon=s.MODE_IMAGE)
-        await self._model(pane, options.model.label)
-        await self._aspect(pane, options.aspect)
-        await self._radio(pane, text=count_pattern(options.count))
-        await self.page.keyboard.press("Escape")
-        await self.page.wait_for_timeout(250)
+        button = (
+            buttons.nth(index)
+            if index is not None
+            else buttons.filter(has_text=re.compile(rf"^\s*{value}\s*$", re.IGNORECASE)).first
+        )
+        if await button.count():
+            await self._check(button)
+        elif wanted:
+            raise FlowError(f"this account offers no {what} choice for the model")
 
-    async def apply_video_options(self, options: VideoOptions) -> int | None:
-        """Set every video option; returns the credit price the pane shows, if readable."""
+    async def apply_image_options(self, options: ImageOptions) -> None:
+        direct = await self.direct()
+        if direct:
+            await self._enter_command(s.MODE_IMAGE)
         pane = await self._settings_pane()
-        await self._radio(pane, icon=s.MODE_VIDEO)
-        await self._radio(pane, icon=options.mode.icon)
-        await self._model(pane, options.model.label)
+        if not direct:
+            await self._radio(pane, icon=s.MODE_IMAGE)
+        await self._model(pane, options.model)
+        await self._aspect(pane, options.aspect)
+        await self._preset(
+            pane.locator(s.RADIO),
+            "resolution",
+            options.resolution,
+            options.model.default_resolution,
+            None,
+        )
+        thinking = options.thinking or options.model.default_thinking
+        await self._preset(
+            pane.locator(s.THINKING_RADIO),
+            "thinking",
+            options.thinking,
+            options.model.default_thinking,
+            THINKING_LEVELS.index(thinking) if thinking else None,
+        )
+        await self._radio(pane, text=count_pattern(options.count))
+        await self._close_pane()
+
+    async def apply_video_options(
+        self, options: VideoOptions, *, frames: bool = False
+    ) -> int | None:
+        """Set every video option; returns the credit price the pane shows, if readable.
+
+        ``frames``: the clip has a start frame. The direct layout keeps frames
+        (``/animate``) apart from text and ingredients (``/video``).
+        """
+        direct = await self.direct()
+        if direct:
+            animate = frames and options.mode is VideoMode.FRAMES
+            await self._enter_command(s.MODE_ANIMATE if animate else s.MODE_VIDEO)
+        pane = await self._settings_pane()
+        if not direct:
+            await self._radio(pane, icon=s.MODE_VIDEO)
+            await self._radio(pane, icon=options.mode.icon)
+        await self._model(pane, options.model)
         await self._aspect(pane, options.aspect)
         if options.resolution:
             await self._radio(pane, text=options.resolution)
@@ -542,25 +657,32 @@ class FlowPage:
             await self._duration(pane, options.duration)
         await self._radio(pane, text=count_pattern(options.count))
         await self.page.wait_for_timeout(200)
-        price = credit_price(await pane.inner_text())
-        await self.page.keyboard.press("Escape")
-        await self.page.wait_for_timeout(250)
+        price = await self._price(pane)
+        await self._close_pane()
         return price
+
+    async def _price(self, pane: Locator) -> int | None:
+        link = pane.locator(s.PRICE).first
+        if await link.count():
+            number = re.search(r"\d+", await link.inner_text())
+            if number:
+                return int(number.group())
+        return credit_price(await pane.inner_text())
 
     # --- media ------------------------------------------------------------------------
     async def _open_file_chooser(self) -> FileChooser:
         """Ctrl+U opens the upload chooser, but not while the prompt box has focus (there it
-        means underline). Leave the box first; fall back to the toolbar's add menu."""
+        means underline). Leave the box first; fall back to the media picker's upload button."""
         await self.page.keyboard.press("Escape")
         await self.page.evaluate("() => document.activeElement && document.activeElement.blur()")
         try:
             async with self.page.expect_file_chooser(timeout=2500) as chooser_info:
                 await self.page.keyboard.press("Control+U")
             return await chooser_info.value
-        except Exception:
+        except PlaywrightTimeout:
             pass
-        await self.page.locator(s.TOOLBAR_ADD).first.click()
-        item = self.page.locator(s.MENU_UPLOAD).first
+        await self.page.locator(f"{s.PICKER_OPEN}, {s.EMPTY_SLOT}").first.click()
+        item = self.page.locator(s.PICKER_UPLOAD).first
         await item.wait_for(state="visible", timeout=5000)
         async with self.page.expect_file_chooser(timeout=8000) as chooser_info:
             await item.click()
@@ -654,14 +776,23 @@ class FlowPage:
         if await items.count() != 1:
             await self.page.keyboard.press("Escape")
             return False
-        await items.first.click()
-        add = self.page.locator(s.PICKER_ADD)
-        with contextlib.suppress(Exception):
-            await add.first.wait_for(state="visible", timeout=1500)
-        if await add.count():
-            await add.first.click()
+        await self._pick(items.first)
         log.info("attached %s (%s) from the picker", media_id, name)
         return True
+
+    async def _pick(self, item: Locator) -> None:
+        """Choose a picker entry. The click usually attaches it and closes the picker; some
+        versions only show its details, with an add button that attaches it. Pressing that
+        button while the picker is closing fails, so look at the prompt box first."""
+        before = await self.attachments()
+        await item.click()
+        for timeout_s in (2.5, 6.0):
+            with contextlib.suppress(FlowError):
+                await self._wait_attachments(before + 1, timeout_s)
+                return
+            with contextlib.suppress(PlaywrightTimeout):
+                await self.page.locator(s.PICKER_ADD).first.click(timeout=1500)
+        await self._wait_attachments(before + 1)
 
     async def _tile_menu(self, media_id: str, item_selector: str) -> None:
         img = await self._media_img(media_id)
@@ -723,6 +854,9 @@ class FlowPage:
         await items.first.wait_for(state="visible", timeout=5000)
         if token:
             match = items.filter(has=self.page.locator(f"img[src*='{token}']"))
+            # The list comes up before its thumbnails do.
+            with contextlib.suppress(PlaywrightTimeout):
+                await match.first.wait_for(state="attached", timeout=3000)
         else:
             # No thumbnail to compare: accept the title only when it is unambiguous.
             match = items.filter(has_text=title)
@@ -738,12 +872,14 @@ class FlowPage:
         if not await match.count():
             await self.page.keyboard.press("Escape")
             raise AssetNotFound(f"media {media_id} is not offered in the frame picker")
-        await match.first.click()
-        await self.page.locator(s.PICKER_ADD).first.click()
-        await self._wait_attachments(before + 1)
+        await self._pick(match.first)
 
     # --- generate ---------------------------------------------------------------------
     async def _type_and_submit(self, prompt: str) -> None:
+        if await self.direct() and not await self._command():
+            # Without a command the prompt would go to Flow's agent, which plans (and
+            # spends) on its own.
+            raise FlowError("Flow's prompt box lost its direct command; nothing was submitted")
         composer = self.page.locator(s.COMPOSER).first
         await composer.click()
         await self.page.keyboard.press("Control+End")
@@ -758,53 +894,166 @@ class FlowPage:
             await asyncio.sleep(0.05)
         await submit.click()
 
+    async def _follow(
+        self,
+        prompt: str,
+        what: str,
+        timeout_s: float,
+        on_ids: Callable[[list[str]], None] | None = None,
+    ) -> tuple[list[replies.MediaRecord], list[replies.ImageResult]]:
+        """Submit and follow the new media until Flow reports every one of them done.
+
+        Flow's RPCs differ per layout and mode and change, so new media are recognised by
+        shape: any record of this project that appears queued or running after the click, or
+        sits in a submit's own reply. Returns them in the order Flow accepted them; the list
+        is empty when no readable record came in time. The second list is filled instead by
+        the held image reply Flow used until December 2026.
+        """
+        records: dict[str, replies.MediaRecord] = {}
+        done: list[replies.MediaRecord] = []
+        async with ReplyWatch(self.page, None) as watch:
+            await self._type_and_submit(prompt)
+            log.info("%s submitted; following the project's replies", what)
+            deadline = time.monotonic() + timeout_s
+            seen = 0
+            answered: float | None = None
+            while time.monotonic() < deadline:
+                await watch.wait(2.0)
+                for rpc_id, _status, text in watch.bodies[seen:]:
+                    seen += 1
+                    if rpc_id == CHAT:
+                        answered = time.monotonic()
+                        reasons = sorted(set(_REASON.findall(text)))
+                        if reasons and not records:
+                            log.info("refusal in the agent's answer: %s", text[-500:])
+                            _raise_for_refusal(be.RpcError(CHAT, None, reasons))
+                        continue
+                    try:
+                        payload = be.parse_reply(text, rpc_id)
+                    except be.RpcError as exc:
+                        unusual = any(UNUSUAL in reason for reason in exc.reasons)
+                        if rpc_id in SUBMIT_RPCS or (unusual and not records):
+                            log.info("refusal in %s: %s", rpc_id, exc)
+                            _raise_for_refusal(exc)
+                        continue
+                    except be.MissingReply:
+                        continue
+                    if rpc_id == IMAGE_RPC:
+                        images = replies.image_results(payload)
+                        if not images:
+                            raise GenerationRefused("Flow answered without any image")
+                        return [], images
+                    for record in replies.media_records(payload, self.project_id):
+                        known = records.get(record.media_id)
+                        if known is None:
+                            active = record.status in (
+                                replies.STATUS_QUEUED,
+                                replies.STATUS_RUNNING,
+                            )
+                            if not active and rpc_id not in SUBMIT_RPCS:
+                                continue
+                        records[record.media_id] = record
+                        if known is None:
+                            log.info("%s %s accepted via %s", what, record.media_id, rpc_id)
+                            if on_ids is not None:
+                                try:
+                                    on_ids(list(records))
+                                except Exception:
+                                    log.exception("could not report accepted media ids")
+                        elif known.status != record.status:
+                            log.info("%s %s status %s", what, record.media_id, record.status)
+                failed = [
+                    r
+                    for r in records.values()
+                    if r.status
+                    not in (
+                        None,
+                        replies.STATUS_QUEUED,
+                        replies.STATUS_RUNNING,
+                        replies.STATUS_DONE,
+                    )
+                ]
+                done = [r for r in records.values() if r.status == replies.STATUS_DONE]
+                if failed and len(failed) + len(done) == len(records):
+                    if not done:
+                        raise GenerationRefused(
+                            f"Flow reported the {what} failed (status {failed[0].status})"
+                            + await self._failure_reason()
+                        )
+                    log.warning("%d of %d failed: %s", len(failed), len(records), failed)
+                    return done, []
+                if records and len(done) == len(records):
+                    return done, []
+                if answered and not records and time.monotonic() - answered > CHAT_GRACE_S:
+                    raise GenerationRefused(
+                        f"Flow answered but started no {what}" + await self._failure_reason()
+                    )
+                lost = any(rpc_id in SUBMIT_RPCS for rpc_id in watch.unreadable)
+                if lost and what == "image" and not records:
+                    break  # the project's own list still has the image
+        if records:
+            pending = " ".join(i for i, r in records.items() if r not in done)
+            raise FlowError(
+                f"the {what} was not ready within {timeout_s:.0f} s; "
+                f"it may still finish: sw download {pending}"
+            )
+        return [], []
+
+    async def _failure_reason(self) -> str:
+        """Flow writes its reason (a policy refusal, say) on the failed tile."""
+        await asyncio.sleep(2)
+        with contextlib.suppress(Exception):
+            await self.page.evaluate(SCROLL_TOP_JS, s.GRID_SCROLLER)
+            reasons = await self.page.evaluate(FAILED_TILES_JS)
+            if reasons:
+                return f": {reasons[0]}"
+        return ""
+
     async def generate_images(
-        self, prompt: str, count: int = 1, timeout_s: float | None = None
+        self,
+        prompt: str,
+        count: int = 1,
+        timeout_s: float | None = None,
+        *,
+        on_ids: Callable[[list[str]], None] | None = None,
     ) -> list[replies.ImageResult]:
         """Submit and return the new images.
 
-        Flow answers with ``ogiZ0b``. If no readable answer arrives in time (the page can
-        cancel it once read, which once looked like a lost reply), the new images are taken
-        from the project's media list instead and marked ``recovered``.
+        If Flow's replies cannot be read in time, the new images are taken from the
+        project's media list instead and marked ``recovered``.
         """
         if timeout_s is None:
             timeout_s = env_seconds("STUDIOWRIGHT_IMAGE_TIMEOUT_S", 240)
         before = await self.grid_media_ids()
         submitted = time.time()
-        async with ReplyWatch(self.page, [IMAGE_RPC]) as watch:
-            await self._type_and_submit(prompt)
-            log.info("image submitted; waiting for Flow's reply")
-            deadline = time.monotonic() + timeout_s
-            while not watch.bodies and not watch.unreadable and time.monotonic() < deadline:
-                await watch.wait(1.0)
-        if watch.bodies:
-            _rpc_id, status, text = watch.bodies[0]
-            try:
-                payload = be.parse_reply(text, IMAGE_RPC)
-            except be.RpcError as exc:
-                _raise_for_refusal(exc)
-                raise
-            except be.MissingReply as exc:
-                raise FlowError(f"unreadable image reply (HTTP {status})") from exc
-            results = replies.image_results(payload)
-            if not results:
-                raise GenerationRefused("Flow answered without any image")
-            return results
-        why = (
-            "Flow's image reply could not be read"
-            if watch.unreadable
-            else f"no image reply within {timeout_s:.0f} s"
-        )
-        log.warning("%s; looking for the new image in the project", why)
-        found = replies.new_media(before, await self.list_media(), submitted - CLOCK_SLACK_S, count)
+        records, held = await self._follow(prompt, "image", timeout_s, on_ids)
+        if held:
+            return held
+        recovered = not records
+        if recovered:
+            log.warning("no readable image reply; looking for the new image in the project")
+            listed = await self.list_media()
+            found = replies.new_media(before, listed, submitted - CLOCK_SLACK_S, count)
+            records = [replies.MediaRecord(i.media_id, i.media_id, None) for i in found]
         results = []
-        for item in found:
-            urls = await self.edit_view_urls(item.media_id)
-            if "image" in urls:
-                results.append(replies.ImageResult(item.media_id, urls["image"], recovered=True))
-        await self.reload()
+        for record in records:
+            url, reencoded = await self.file_url(record, "image")
+            results.append(
+                replies.ImageResult(
+                    record.media_id,
+                    url,
+                    record.width,
+                    record.height,
+                    record.workflow_id,
+                    recovered=recovered,
+                    reencoded=reencoded,
+                )
+            )
         if not results:
-            raise FlowError(f"{why}, and no new image is in the project")
+            raise FlowError(
+                f"no readable image reply within {timeout_s:.0f} s, "
+                "and no new image is in the project"
+            )
         return results
 
     async def grid_media_ids(self) -> set[str]:
@@ -845,166 +1094,55 @@ class FlowPage:
         *,
         on_ids: Callable[[list[str]], None] | None = None,
     ) -> list[VideoClip]:
-        """Submit and follow the clip(s) until their signed URLs arrive.
+        """Submit and return the finished clip(s).
 
-        Flow's submit RPC differs per mode and can change, so the new clips are recognised
-        by shape: any record of this project that appears queued or running after the click.
-        ``on_ids`` receives a snapshot whenever a new media id is accepted, before URLs
-        arrive. Observer errors are logged without interrupting the generation.
+        ``on_ids`` receives a snapshot whenever a new media id is accepted, before the clip
+        is made. Observer errors are logged without interrupting the generation.
         """
-        async with ReplyWatch(self.page, None) as watch:
-            await self._type_and_submit(prompt)
-            log.info("video submitted; following the project's replies")
-            deadline = time.monotonic() + timeout_s
-            new_ids: set[str] = set()
-            records: dict[str, replies.VideoRecord] = {}
-            urls: dict[str, dict[str, str]] = {}
-            seen = 0
-            finished_at: float | None = None
-            while time.monotonic() < deadline:
-                await watch.wait(2.0)
-                for rpc_id, _status, text in watch.bodies[seen:]:
-                    seen += 1
-                    try:
-                        payload = be.parse_reply(text, rpc_id)
-                    except be.RpcError as exc:
-                        if rpc_id in VIDEO_SUBMIT_RPCS or not new_ids:
-                            log.info("refusal in %s: %s", rpc_id, exc)
-                            if any(UNUSUAL in reason for reason in exc.reasons):
-                                raise UnusualActivity(str(exc)) from exc
-                            if rpc_id in VIDEO_SUBMIT_RPCS:
-                                raise GenerationRefused(str(exc)) from exc
-                        continue
-                    except be.MissingReply:
-                        continue
-                    if rpc_id in VIDEO_SUBMIT_RPCS:
-                        balance = replies.credit_balance(payload)
-                        if balance is not None:
-                            self.credits_left = balance
-                            log.info("credits left: %s", balance)
-                    for record in replies.video_records(payload, self.project_id):
-                        active = record.status in (replies.STATUS_QUEUED, replies.STATUS_RUNNING)
-                        if record.media_id not in new_ids and (
-                            active or rpc_id in VIDEO_SUBMIT_RPCS
-                        ):
-                            new_ids.add(record.media_id)
-                            log.info("clip %s accepted via %s", record.media_id, rpc_id)
-                            if on_ids is not None:
-                                try:
-                                    on_ids(sorted(new_ids))
-                                except Exception:
-                                    log.exception("could not report accepted clip ids")
-                        if record.media_id in new_ids:
-                            previous = records.get(record.media_id)
-                            if previous is None or previous.status != record.status:
-                                log.info("clip %s status %s", record.media_id, record.status)
-                            records[record.media_id] = record
-                    for media_id, found in replies.media_urls(payload).items():
-                        urls.setdefault(media_id, {}).update(found)
-                done = bool(new_ids) and all(
-                    records.get(i) and records[i].status == replies.STATUS_DONE for i in new_ids
-                )
-                if done and finished_at is None:
-                    finished_at = time.monotonic()
-                if (
-                    finished_at is not None
-                    and time.monotonic() - finished_at > 8
-                    and not all("video" in urls.get(i, {}) for i in new_ids)
-                ):
-                    # Some modes never fetch the finished clip's URL on their own; opening
-                    # the edit view makes the page fetch fresh URLs for every medium.
-                    log.info("clip done; fetching its URL through the edit view")
-                    for media_id, found in (await self.fresh_media_urls()).items():
-                        urls.setdefault(media_id, {}).update(found)
-                if new_ids and all("video" in urls.get(i, {}) for i in new_ids):
-                    log.info("clip URLs received")
-                    return [
-                        VideoClip(
-                            i,
-                            urls[i]["video"],
-                            urls[i].get("image"),
-                            records[i].workflow_id if i in records else urls[i].get("workflow"),
-                        )
-                        for i in sorted(new_ids)
-                    ]
-                failed = [
-                    r
-                    for r in records.values()
-                    if r.status
-                    not in (
-                        None,
-                        replies.STATUS_QUEUED,
-                        replies.STATUS_RUNNING,
-                        replies.STATUS_DONE,
-                    )
-                ]
-                if failed:
-                    # Flow writes its reason (a policy refusal, say) on the failed tile.
-                    await asyncio.sleep(2)
-                    with contextlib.suppress(Exception):
-                        await self.page.evaluate(SCROLL_TOP_JS, s.GRID_SCROLLER)
-                    reasons: list[str] = []
-                    with contextlib.suppress(Exception):
-                        reasons = await self.page.evaluate(FAILED_TILES_JS)
-                    reason = f": {reasons[0]}" if reasons else ""
-                    raise GenerationRefused(
-                        f"Flow reported the clip failed (status {failed[0].status}){reason}"
-                    )
-        pending = " ".join(sorted(new_ids))
-        hint = f"; it may still finish: sw download {pending}" if pending else ""
-        raise FlowError(f"the clip was not ready within {timeout_s:.0f} s{hint}")
+        records, _ = await self._follow(prompt, "clip", timeout_s, on_ids)
+        if not records:
+            raise FlowError(f"the clip was not ready within {timeout_s:.0f} s")
+        with contextlib.suppress(Exception):
+            self.credits_left = await self.credits()
+        clips = []
+        for record in records:
+            url, reencoded = await self.file_url(record, "video")
+            clips.append(VideoClip(record.media_id, url, record.workflow_id, reencoded))
+        return clips
 
-    async def fresh_media_urls(self) -> dict[str, dict[str, str]]:
-        """Signed URLs for every medium in the project, keyed by media id.
+    async def credits(self) -> int | None:
+        """The account's credit balance, as the page itself asks for it."""
+        return replies.account_credits(await rpc.call(self.page, rpc.CREDITS, []))
 
-        Opening any tile's edit view makes the page fetch fresh URLs for the whole project
-        (``as29s``); they are read from that reply, then the page returns to the grid.
-        """
-        tile = self.page.locator(f"{s.VIDEO_TILE}, {s.IMAGE_TILE}").first
-        if not await tile.count():
-            raise AssetNotFound("the project has no media yet")
-        urls: dict[str, dict[str, str]] = {}
-        async with ReplyWatch(self.page, ["as29s"]) as watch:
-            await tile.click()
-            await self.page.wait_for_url(re.compile(r".*/edit/.*"), timeout=10_000)
-            # The page answers in several batches; wait until the replies go quiet.
-            started = last = time.monotonic()
-            while time.monotonic() - started < 20:
-                if await watch.wait(0.5):
-                    last = time.monotonic()
-                elif watch.bodies and time.monotonic() - last > 2.5:
-                    break
-        for rpc_id, _status, text in watch.bodies:
+    async def medium(self, media_id: str) -> tuple[replies.MediaRecord | None, dict[str, str]]:
+        """One medium's record and its signed URLs (``image`` and/or ``video``), asked for the
+        way the page does when its download button is pressed."""
+        path = f"/project/{self.project_id}"
+        try:
+            payload = await rpc.call(self.page, rpc.MEDIUM, [media_id], path)
+        except (be.RpcError, be.MissingReply) as exc:
+            raise AssetNotFound(f"Flow knows no medium {media_id} ({exc})") from exc
+        record = next((r for r in replies.media_records(payload) if r.media_id == media_id), None)
+        return record, replies.media_urls(payload).get(media_id, {})
+
+    async def file_url(self, record: replies.MediaRecord, kind: str) -> tuple[str, bool]:
+        """A finished medium's file: the original's signed URL or, when Flow gives none, its
+        re-encoded copy (then True)."""
+        problem = "Flow gave no URL for its file"
+        for attempt in range(3):
             try:
-                payload = be.parse_reply(text, rpc_id)
-            except (be.RpcError, be.MissingReply):
-                continue
-            for media_id, found in replies.media_urls(payload).items():
-                urls.setdefault(media_id, {}).update(found)
-            for media_id, workflow_id in replies.workflow_ids(payload).items():
-                urls.setdefault(media_id, {}).setdefault("workflow", workflow_id)
-        await self.page.goto(self.url, wait_until="domcontentloaded")
-        await self.ready()
-        return urls
-
-    async def edit_view_urls(self, media_id: str) -> dict[str, str]:
-        """Fresh signed URLs of one medium, from its own edit view (no grid needed)."""
-        found: dict[str, str] = {}
-        async with ReplyWatch(self.page, ["as29s"]) as watch:
-            await self.page.goto(f"{self.url}/edit/{media_id}", wait_until="domcontentloaded")
-            started = last = time.monotonic()
-            while time.monotonic() - started < 20:
-                if await watch.wait(0.5):
-                    last = time.monotonic()
-                elif watch.bodies and time.monotonic() - last > 2.0:
-                    break
-        for rpc_id, _status, text in watch.bodies:
-            try:
-                payload = be.parse_reply(text, rpc_id)
-            except (be.RpcError, be.MissingReply):
-                continue
-            found.update(replies.media_urls(payload).get(media_id, {}))
-        return found
+                _record, urls = await self.medium(record.media_id)
+            except (FlowError, rpc.NotSignedIn) as exc:
+                problem = str(exc)
+            else:
+                if kind in urls:
+                    return urls[kind], False
+            await asyncio.sleep(1 + attempt)
+        copy = replies.served_url(record.url, kind) if record.url else None
+        if copy is None:
+            raise FlowError(f"{kind} {record.media_id} is done, but {problem}")
+        log.warning("no original for %s (%s); using Flow's copy", record.media_id, problem)
+        return copy, True
 
     async def rename(self, media_id: str, title: str) -> None:
         """Set one medium's display name through its edit view's title field.
