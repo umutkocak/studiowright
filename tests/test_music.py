@@ -424,3 +424,17 @@ def test_the_chat_is_busy_between_a_runs_start_and_end() -> None:
     ):
         chat.feed("1", f"event: {event}\ndata: {json.dumps(data)}\n\n".encode())
         assert chat.busy is busy
+
+
+async def test_uploads_and_deleted_songs_do_not_hold_up_the_wait() -> None:
+    mine = {"id": SONG, "op_type": "audio_upload", "duration": {"status": "completed"}}
+    with Watch(_QuietPage()) as watch:  # type: ignore[arg-type]
+        for path, body in (
+            ("/producer/upload-audio", {"id": SONG}),
+            (f"/producer/upload-audio/{SONG}/upload-check-status", {"status": "complete"}),
+            ("/clips/auth-user?limit=5", {"clips": [mine]}),
+            ("/clips", {"clips": {"gone": {"id": "gone"}}}),
+        ):
+            watch.bodies.append((path, 200, json.dumps(body)))
+        await watch.wait(timeout_s=5, until=lambda w: bool(w.uploads), settle_s=0.05)
+    assert watch.uploads[SONG][0] == "complete" and not watch.clips

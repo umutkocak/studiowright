@@ -22,7 +22,15 @@ from playwright.async_api import Locator, Page, Request, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from studiowright.browser import ChromeSession, capture_download, ensure_rendering
-from studiowright.errors import Charged, FlowError, NotReady, NotSignedIn, PageChanged
+from studiowright.errors import (
+    Charged,
+    FlowError,
+    GenerationRefused,
+    NextStep,
+    NotReady,
+    NotSignedIn,
+    PageChanged,
+)
 from studiowright.music.options import (
     AudioFormat,
     Cover,
@@ -49,14 +57,14 @@ INSTRUMENTAL = "button[aria-label='Toggle instrumental mode']"
 SONG_MENU = "main button[aria-haspopup='menu']"
 CHAT_BOX = "textarea[aria-label='Chat message']"
 ATTACH = "button[aria-label='Add audio or image']"
-AUDIO_INPUT = "input[type='file'][accept^='audio']"
-IMAGE_INPUT = "input[type='file'][accept='image/*']"
 POPOVER = "[data-radix-popper-content-wrapper]"
 DIALOG = "[role='dialog']"
 #: The song page's "Edit details" dialog.
 SONG_NAME = "input[placeholder='Song name'], input[aria-label='Song name']"
 COVER_INPUT = "input[type='file'][accept^='image']"
 
+#: The ``op_type`` of the user's own audio: an input, never a result.
+UPLOAD_KIND = "audio_upload"
 #: Song kinds (``op_type``) each action makes.
 SONG_KINDS = {"audio__create_song", "create_song", "lyria__generate_song"}
 EDIT_KINDS = {
@@ -100,6 +108,13 @@ _FAIL_PATHS = (
     "/mono/tool-call",
     "/mono/library",
 )
+
+
+class RightsNotConfirmed(FlowError):
+    """Flow Music wants the user's word that they may upload the file."""
+
+    next_step: NextStep = "fix_input"
+    charged: Charged | None = "no"
 
 
 class NotStarted(FlowError):
@@ -182,12 +197,13 @@ class Watch:
     def _wanted(self, clip: Clip) -> bool:
         """A song this action made: not seen before, of the right kind, created after the
         action began (pages also fetch recent songs for their lists and player)."""
-        if clip.clip_id in self.known:
+        if clip.clip_id in self.known or clip.kind == UPLOAD_KIND:
             return False
         if self.kinds is not None and clip.kind not in self.kinds:
             return False
-        created = clip.created
-        return created is None or created.timestamp() >= self._since()
+        if clip.created is None:
+            return clip.complete  # deleted songs come back as bare stubs
+        return clip.created.timestamp() >= self._since()
 
     def _since(self) -> float:
         """When the action began, by Flow Music's clock."""
@@ -896,28 +912,36 @@ class MusicPage:
             failure.cancel()
             self.page.remove_listener("response", on_response)
 
-    async def _attach_menu(self, item: str, confirm_rights: bool) -> None:
-        """Open the chat's "+" menu entry, accepting the upload notice only when allowed."""
-        await self.page.locator(ATTACH).click()
-        await self.page.get_by_role("menuitem").filter(has_text=item).first.click()
-        agree = self.page.get_by_role("button", name="I agree")
-        with contextlib.suppress(Exception):
-            await agree.wait_for(state="visible", timeout=1_500)
-        if await agree.count() and await agree.is_visible():
-            if not confirm_rights:
-                await self.page.keyboard.press("Escape")
-                raise FlowError("Flow Music asks you to confirm you have the rights to the file")
-            await agree.click()
-        await self.page.keyboard.press("Escape")
+    async def _choose_file(self, item: str, path: Path, confirm_rights: bool) -> None:
+        """Give ``path`` to the chat's "+" menu entry, accepting the upload notice (shown
+        once per account) only when allowed."""
+        for _ in range(2):  # agreeing can close the menu without opening the chooser
+            chooser = asyncio.ensure_future(self.page.wait_for_event("filechooser", timeout=8_000))
+            await self.page.locator(ATTACH).first.click()
+            await self.page.get_by_role("menuitem", name=item, exact=True).first.click()
+            agree = self.page.get_by_role("button", name="I agree")
+            with contextlib.suppress(PlaywrightTimeout):
+                await agree.wait_for(state="visible", timeout=1_500)
+            if await agree.count() and await agree.is_visible():
+                if not confirm_rights:
+                    chooser.cancel()
+                    await self.page.keyboard.press("Escape")
+                    raise RightsNotConfirmed(
+                        "Flow Music asks you to confirm that you have the rights to the file"
+                    )
+                await agree.click()
+            with contextlib.suppress(PlaywrightTimeout):
+                await (await chooser).set_files(str(path))
+                return
+        raise PageChanged(f"Flow Music opened no file chooser for {item!r}")
 
     async def upload_audio(
-        self, path: Path, *, confirm_rights: bool, timeout_s: float = 300
+        self, path: Path, *, confirm_rights: bool, timeout_s: float = 900
     ) -> str:
         """Attach an audio file in the chat box; returns its song id once Flow Music has
         checked it. The file then works like any song (remix, stems, ...)."""
-        await self._attach_menu("Audio", confirm_rights)
         with Watch(self.page) as watch:
-            await self.page.locator(AUDIO_INPUT).set_input_files(str(path))
+            await self._choose_file("Audio", path, confirm_rights)
 
             def checked(w: Watch) -> bool:
                 return bool(w.uploads) and all(
@@ -927,13 +951,12 @@ class MusicPage:
             await watch.wait(timeout_s=timeout_s, until=checked, settle_s=0.5)
         upload_id, (state, reason) = next(iter(watch.uploads.items()))
         if state in ("failed", "error", "rejected"):
-            raise FlowError(f"Flow Music did not accept {path.name}: {reason or state}")
+            raise GenerationRefused(f"Flow Music did not accept {path.name}: {reason or state}")
         log.info("uploaded %s as %s (%s)", path.name, upload_id, state)
         return upload_id
 
     async def attach_image(self, path: Path, *, confirm_rights: bool) -> None:
-        await self._attach_menu("Image", confirm_rights)
-        await self.page.locator(IMAGE_INPUT).first.set_input_files(str(path))
+        await self._choose_file("Image", path, confirm_rights)
         await self.page.wait_for_timeout(1500)
 
     async def chat(self, message: str, *, timeout_s: float = 900) -> Watch:

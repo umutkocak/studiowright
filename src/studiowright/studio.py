@@ -97,6 +97,10 @@ class VideoRequest:
     download: bool = True
 
 
+#: Flow Music jobs that cost nothing, whatever happens.
+FREE_MUSIC = ("music-trim", "music-stems", "music-video", "music-download", "music-upload")
+
+
 def _unique(path: Path) -> Path:
     candidate, number = path, 2
     while candidate.exists():
@@ -929,7 +933,9 @@ class Studio:
             self.store.update_job(job_id, status="done", result=result, finished=time.time())
             return result
         except BaseException as exc:
-            await self._fail(job_id, exc, MUSIC_ROOT, submitted=self._music_sent)
+            await self._fail(
+                job_id, exc, MUSIC_ROOT, submitted=self._music_sent and kind not in FREE_MUSIC
+            )
             raise
         finally:
             self._music_lock.release()
