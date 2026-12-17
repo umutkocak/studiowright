@@ -42,7 +42,9 @@ request the page signed would be circumvention. So:
   Replies start with `)]}'` and carry rows `["wrb.fr", "<rpcid>", "<payload JSON>", …]`.
 - **Session values.** `WIZ_global_data.FdrFJe` = `f.sid`, `cfb2h` = `bl`, `SNlM0e` = `at`.
 - **Refusals arrive as HTTP 200.** The payload is null and an `ErrorInfo` reason is
-  attached; code 7 with `PUBLIC_ERROR_UNUSUAL_ACTIVITY` starts a 30-minute cooldown.
+  attached; code 7 with `PUBLIC_ERROR_UNUSUAL_ACTIVITY` starts a cooldown. In the direct
+  layout it arrives in the chat channel as `reCAPTCHA evaluation failed` with the same reason
+  (seen 2026-12-17).
 - **RPCs seen.**
 
   | RPC | Role |
@@ -163,6 +165,26 @@ the way the page does (`nzlxg`).
 Prices are read from Flow's own settings pane before submitting (`--dry-run`,
 `--max-credits`). Submits are spaced 20 s apart plus 0-6 s of jitter per profile, across
 processes (SQLite).
+
+**What "unusual activity" followed (9,000 recorded submits, October to December 2026).**
+
+| Situation | Images refused | Clips refused |
+| --- | --- | --- |
+| within a running series | 0.3 % | 5 % |
+| 20-45 s after the previous submit | 0.2 % | 0 of 32 |
+| 3-5 min after the previous submit | 0.7 % | 8 % |
+| 30 submits or more in the last hour | 0.4 % | 1 % |
+| first job on a project page just opened, within a minute of the last job | 2 % | |
+| first job after 90 min to 12 h on a page left open | 5 % | 14 of 20 |
+| again 30-35 min after a refusal | 10 % | 39 % |
+| again 45-60 min after a refusal | 2 % | 10 % |
+
+So the number of jobs is not what Flow objects to at this scale; a neglected or barely loaded
+page is, and coming back too soon. One account had nearly all refused clips (145 of 149) while
+others doing the same work had almost none. Hence: a page open for 20 min and idle for 10 is
+loaded again, a fresh page settles for 12 s before its first submit, the cooldown is 45 min and
+doubles on a refusal in a row, and Chrome is closed for it. Nothing here disguises the
+automation or touches the check itself.
 
 ## Measured times (warm tab)
 
