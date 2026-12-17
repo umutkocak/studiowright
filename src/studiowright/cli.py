@@ -70,9 +70,10 @@ def _run(make: Callable[[Studio], Awaitable[Any]], profile: str) -> Any:
         context = click.get_current_context(silent=True)
         if context is not None and context.params.get("as_json"):
             click.echo(json.dumps({"ok": False, **details}, ensure_ascii=False, indent=1))
-        click.echo(f"Error: {details['message']}", err=True)
+        advice = ""
         if details["next_step"] != "fix_input" or isinstance(exc, FlowError):
-            click.echo(f"credits spent: {details['charged']}; {_advice(details)}", err=True)
+            advice = f" [credits spent: {details['charged']}; {_advice(details)}]"
+        click.echo(f"Error: {details['message']}{advice}", err=True)
         raise SystemExit(details["exit_code"]) from exc
 
 

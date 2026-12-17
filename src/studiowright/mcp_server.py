@@ -498,8 +498,9 @@ async def flow_pace(
     """Show or save a profile's submit pacing; saved values persist for every later call.
 
     gap_s: seconds between two submits (default 20); jitter_s: random extra seconds;
-    cooldown_s: pause after an unusual-activity refusal. A profile that gets unusual-activity
-    refusals is safer with gap_s around 150. Environment variables still override.
+    cooldown_s: pause after an unusual-activity refusal (default 2700, doubled by a refusal
+    in a row). A wider gap did not lower refusals when measured, so leave it unless the user
+    asks. Environment variables still override.
     """
     name = _profile(profile)
     store = Store()
