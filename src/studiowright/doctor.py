@@ -161,22 +161,9 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
     async def image_options() -> str:
         pane = await image_pane()
         radios = pane.locator(s.RADIO)
-        aspect_btn = pane.locator(s.ASPECT_MENU_BUTTON)
-        if await aspect_btn.count():
-            await aspect_btn.first.click()
-            entries = page.locator(s.MENU_ITEM_RADIO)
-            await entries.first.wait_for(state="visible", timeout=5000)
-            offered_aspects = await entries.all_inner_texts()
-            await page.keyboard.press("Escape")
-            await page.wait_for_timeout(150)
-            missing = [
-                aspect.value
-                for aspect in Aspect
-                if not any(
-                    re.match(rf"^\s*{re.escape(aspect.value)}(?!\d)", text)
-                    for text in offered_aspects
-                )
-            ]
+        offered = await flow.aspect_values(pane)
+        if offered is not None:
+            missing = [aspect.value for aspect in Aspect if aspect.value not in offered]
         else:
             missing = [
                 aspect.value

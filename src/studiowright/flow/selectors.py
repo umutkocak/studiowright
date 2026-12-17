@@ -35,7 +35,8 @@ SETTINGS_PANE = f"{OVERLAY}:has(flow-prompt-box-settings), {OVERLAY}:has([role='
 RADIO = "[role='radio']"
 MENU_ITEM = "[role='menuitem']"
 MENU_ITEM_RADIO = "[role='menuitemradio']"
-ASPECT_MENU_BUTTON = f"button.aspect-ratio-menu-trigger{icon('arrow_drop_down')}"
+ASPECT_MENU_BUTTON = "button.aspect-ratio-menu-trigger"
+ASPECT_MENU_VALUE = ".aspect-ratio-menu-trigger-label"
 MODEL_MENU_BUTTON = f"button:not(.aspect-ratio-menu-trigger){icon('arrow_drop_down')}"
 #: A model menu entry's name; a caption beside it may say when the model retires.
 MODEL_LABEL = "span.label"

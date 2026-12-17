@@ -557,18 +557,31 @@ class FlowPage:
                 raise FlowError(f"Flow offers no {seconds} s clip; the slider stops at {now} s")
         raise FlowError(f"could not set the clip length to {seconds} s")
 
+    async def aspect_values(self, pane: Locator) -> list[str] | None:
+        """The ratios the aspect menu offers ("16:9", ...), or None where Flow still shows
+        the aspects as radios. Leaves the menu closed and the pane open."""
+        button = pane.locator(s.ASPECT_MENU_BUTTON).first
+        if not await button.count():
+            return None
+        await button.click()
+        items = self.page.locator(s.MENU_ITEM_RADIO)
+        await items.first.wait_for(state="visible", timeout=5000)
+        values = [text.split()[0] for text in await items.all_inner_texts() if text.split()]
+        await self.page.keyboard.press("Escape")
+        await self.page.wait_for_timeout(200)
+        return values
+
     async def _aspect(self, pane: Locator, aspect: Aspect) -> None:
-        """Pick the aspect ratio: Flow moved image aspects into a dropdown menu (Dec 2026);
-        video mode and older accounts still use radios."""
-        menu_btn = pane.locator(s.ASPECT_MENU_BUTTON)
-        if not await menu_btn.count():
+        """Pick the aspect ratio: a menu for images (since December 2026); video mode and
+        older panes use radios."""
+        button = pane.locator(s.ASPECT_MENU_BUTTON).first
+        if not await button.count():
             if aspect.icon is None:
                 raise FlowError(f"Flow offers no aspect {aspect.value!r} here")
             await self._radio(pane, icon=aspect.icon)
             return
-        button = menu_btn.first
-        current = " ".join((await button.inner_text()).replace("arrow_drop_down", "").split())
-        if re.search(rf"(?<!\d){re.escape(aspect.value)}(?!\d)", current):
+        shown = button.locator(s.ASPECT_MENU_VALUE).first
+        if await shown.count() and (await shown.inner_text()).strip() == aspect.value:
             return
         await button.click()
         entries = self.page.locator(s.MENU_ITEM_RADIO)
