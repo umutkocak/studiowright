@@ -19,9 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from playwright.async_api import Locator, Page, Request, Response
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from studiowright.browser import ChromeSession, capture_download, ensure_rendering
-from studiowright.flow.page import FlowError
+from studiowright.errors import Charged, FlowError, NotReady, NotSignedIn, PageChanged
 from studiowright.music.options import (
     AudioFormat,
     Cover,
@@ -103,6 +104,8 @@ _FAIL_PATHS = (
 
 class NotStarted(FlowError):
     """The action sent nothing to Flow Music, so nothing was spent; it is safe to retry."""
+
+    charged: Charged | None = "no"
 
 
 class Watch:
@@ -348,7 +351,7 @@ class Watch:
                     return
             else:
                 settled_at = None
-        raise FlowError(f"Flow Music did not finish within {timeout_s:.0f} s")
+        raise NotReady(f"Flow Music did not finish within {timeout_s:.0f} s")
 
     async def drain(self) -> None:
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -390,7 +393,7 @@ class MusicPage:
             try:
                 await self.page.locator(SIGNED_IN).first.wait_for(state="attached", timeout=20_000)
             except Exception as exc:
-                raise FlowError(
+                raise NotSignedIn(
                     "Flow Music is not signed in for this profile; run "
                     "`sw stop` then `sw auth login --url https://www.flowmusic.app/`"
                 ) from exc
@@ -423,11 +426,25 @@ class MusicPage:
         """Choose an entry in the open song page's "..." menu, through submenus by keyboard
         (pointer travel closes Radix submenus)."""
         await self.page.locator(SONG_MENU).first.click()
+        entries = self.page.get_by_role("menuitem")
+        await entries.first.wait_for(state="visible", timeout=8_000)
+        if (
+            path[0] in ("Split stems", "Trim")
+            and not await entries.filter(has_text=path[0]).count()
+        ):
+            path = ("Edit", *path)  # some accounts keep these one level down
         for index, name in enumerate(path):
             item = self.page.get_by_role("menuitem", name=name, exact=True)
             if not await item.count():
-                item = self.page.get_by_role("menuitem").filter(has_text=name)
-            await item.first.wait_for(state="visible", timeout=8_000)
+                item = entries.filter(has_text=name)
+            try:
+                await item.first.wait_for(state="visible", timeout=8_000)
+            except PlaywrightTimeout as exc:
+                offered = [" ".join(t.split()) for t in await entries.all_inner_texts()]
+                raise PageChanged(
+                    f"this song's menu has no {' > '.join(path[: index + 1])!r}; "
+                    f"it offers: {', '.join(t for t in offered if t) or 'nothing'}"
+                ) from exc
             await item.first.focus()
             await self.page.keyboard.press("ArrowRight" if index < len(path) - 1 else "Enter")
             await self.page.wait_for_timeout(250)
@@ -726,9 +743,17 @@ class MusicPage:
             press, known=known, kinds=kinds, timeout_s=timeout_s, press_again=True
         )
 
+    async def _until_idle(self, timeout_s: float = 180) -> None:
+        """Wait for the Producer's current turn to end; a message sent during it would be
+        folded into that turn."""
+        deadline = time.monotonic() + timeout_s
+        while self.chat_stream.busy and time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+
     async def _send(self, send: Locator) -> None:
         """Press Send. Right after a page change the press can be lost: the message then stays
         in the box (a sent one leaves it at once), so press again."""
+        await self._until_idle()
         box = self.page.locator(CHAT_BOX).first
         text = await box.input_value()
         await send.click()
@@ -822,7 +847,9 @@ class MusicPage:
             self.session,
             lambda: self.song_menu("Download", audio_format.value.upper()),
             target.parent,
+            self.page,
             timeout_s=300,
+            start_timeout_s=60,
         )
         saved.replace(target)
         return target
@@ -850,7 +877,7 @@ class MusicPage:
 
         self.page.on("response", on_response)
         download = asyncio.ensure_future(
-            capture_download(self.session, choose, folder, timeout_s=600)
+            capture_download(self.session, choose, folder, self.page, timeout_s=600)
         )
         failure = asyncio.ensure_future(failed.wait())
         try:

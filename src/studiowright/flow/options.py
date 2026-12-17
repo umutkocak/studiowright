@@ -114,6 +114,37 @@ def check_retired(model: Any, gone: Retirement | None) -> None:
         )
 
 
+def model_table() -> list[dict[str, Any]]:
+    """Every model StudioWright knows: its state and what it takes."""
+    rows = []
+    for model in (*ImageModel, *VideoModel):
+        gone, leaving = RETIRED.get(model), LEAVING.get(model)
+        fate = gone or leaving
+        takes: list[str] = []
+        if isinstance(model, ImageModel):
+            takes += ["1k/2k"] if model.default_resolution else []
+            takes += ["thinking low/medium/high"] if model.default_thinking else []
+        else:
+            takes += (
+                [f"{RESOLUTIONS[0]}/{RESOLUTIONS[1]}"] if model.has_length_and_resolution else []
+            )
+            lengths = model.durations
+            if len(lengths) > 4:
+                takes.append(f"{lengths[0]}-{lengths[-1]} s")
+            elif lengths:
+                takes.append("/".join(map(str, lengths)) + " s")
+        rows.append(
+            {
+                "kind": "image" if isinstance(model, ImageModel) else "video",
+                "model": model.value,
+                "state": "inactive" if gone else "leaving" if leaving else "active",
+                "takes": takes,
+                "note": f"  withdrawn {fate.on}; use {fate.successor}" if fate else "",
+            }
+        )
+    return rows
+
+
 class Aspect(Enum):
     BANNER_8_1 = "8:1"
     PANORAMA_4_1 = "4:1"

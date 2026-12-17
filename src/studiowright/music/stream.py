@@ -30,6 +30,17 @@ class ChatStream:
         self._rest: dict[str, bytes] = {}
         self._tasks: set[asyncio.Future[None]] = set()
 
+    @property
+    def busy(self) -> bool:
+        """Whether a turn of the Producer is running, as far as the stream has told."""
+        running = False
+        for name, data in self.events:
+            if name == "snapshot" and isinstance(data, dict):
+                running = data.get("run") is not None
+            elif name in ("run_started", "run_ended"):
+                running = name == "run_started"
+        return running
+
     async def attach(self, page: Page) -> None:
         self._cdp = await page.context.new_cdp_session(page)
         self._cdp.on("Network.responseReceived", self._on_response)

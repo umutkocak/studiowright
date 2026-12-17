@@ -14,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from studiowright import paths
-from studiowright.chrome import ChromeError
+from studiowright.errors import FlowError, describe
 from studiowright.flow.options import (
     COUNTS,
     IMAGE_RESOLUTIONS,
@@ -26,13 +26,10 @@ from studiowright.flow.options import (
     Aspect,
     ImageModel,
     ImageOptions,
-    OptionError,
     VideoMode,
     VideoModel,
     VideoOptions,
 )
-from studiowright.flow.page import FlowError
-from studiowright.flow.rpc import NotSignedIn
 from studiowright.music.options import (
     AudioFormat,
     ChatRequest,
@@ -40,8 +37,8 @@ from studiowright.music.options import (
     MusicRequest,
     VideoTemplate,
 )
-from studiowright.pacing import CoolingDown, Governor, PaceSettings, save_pace
-from studiowright.store import Store
+from studiowright.pacing import Governor, PaceSettings, save_pace
+from studiowright.store import Store, job_record
 from studiowright.studio import ImageRequest, Studio, VideoRequest
 
 log = logging.getLogger("studiowright.mcp")
@@ -63,14 +60,17 @@ own subscriptions and credits.
 - Flow Music (music_* tools) has its own credit balance: about 5 credits per new song,
   extension, cover, replacement or variation; about 40 s each. music_library is free and
   shows the balance. Songs are referred to by the "id" values results return, or "last".
+- A failed call says whether credits were spent ("charged": no / maybe / yes) and what to do
+  ("next_step"): retry, wait (retry_after_s), recover (flow_recover with the job_id: fetches
+  what was made without paying again), fix_input, other_model, sign_in, report.
 - Uploading audio or images to Flow Music needs the user's own confirmation that they
   have the rights to the files (confirm_rights); never set it on your own.
 """
 
 server = MCPServer("studiowright", instructions=INSTRUCTIONS)
 
-#: Errors whose message is written for the person (or agent) who made the call.
-_PLAIN = (FlowError, NotSignedIn, CoolingDown, ChromeError, OptionError, FileNotFoundError)
+#: Tools that can spend credits; ``sw mcp --no-spend`` leaves them out altogether.
+SPENDING = ("flow_generate_video", "music_generate", "music_edit", "music_chat")
 
 
 def tool[**P, R](operation: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
@@ -85,10 +85,12 @@ def tool[**P, R](operation: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[
         except ToolError:
             raise
         except Exception as exc:
-            text = str(exc).strip() or type(exc).__name__
-            if not isinstance(exc, _PLAIN):
+            details = describe(exc)
+            if not isinstance(exc, FlowError | ValueError | FileNotFoundError):
                 log.exception("%s failed", operation.__name__)
-                text = f"{type(exc).__name__}: {text.splitlines()[0]}"
+                details["message"] = f"{details['error']}: {details['message']}"
+            facts = {k: v for k, v in details.items() if k not in ("message", "exit_code")}
+            text = f"{details['message']}\n{json.dumps(facts, ensure_ascii=False)}"
             raise ToolError(text) from exc
 
     server.tool()(run)
@@ -166,6 +168,7 @@ async def flow_generate_image(
     size: str | None = None,
     resolution: str | None = None,
     thinking: str | None = None,
+    download: bool = True,
     profile: str | None = None,
 ) -> dict[str, Any]:
     """Generate 1-4 images in Google Flow and save them locally.
@@ -178,6 +181,7 @@ async def flow_generate_image(
     thinking: "low", "medium" or "high" for Nano Banana 3 (default medium) and 2.1 (high).
     size: download size as Flow labels it, upscaled when larger than what was generated
     ("2K", "4K", "8K"); default original.
+    download: false leaves the images in Flow (saves disk space); flow_download gets them.
     Returns file paths, media ids, image sizes and the job id.
     """
     request = ImageRequest(
@@ -187,6 +191,7 @@ async def flow_generate_image(
         project,
         _out(out_dir),
         size,
+        download,
     )
     async with Studio(_profile(profile)) as studio:
         return await studio.image(request)
@@ -209,6 +214,7 @@ async def flow_generate_video(
     size: str | None = None,
     max_credits: int | None = None,
     dry_run: bool = False,
+    download: bool = True,
     profile: str | None = None,
 ) -> dict[str, Any]:
     """Generate a video clip in Google Flow (costs credits) and save it locally.
@@ -221,7 +227,8 @@ async def flow_generate_video(
     8 (some accounts only offer 8). resolution (360p/720p) applies to Omni only.
     size: download size as Flow labels it (e.g. "1080p" upscaled from a 720p clip, "270p"
     GIF); default original.
-    max_credits: refuse before submitting if Flow's stated price is higher.
+    max_credits: refuse before submitting if Flow's stated price is higher or unreadable.
+    download: false leaves the clip in Flow; flow_download gets it later.
     dry_run: return Flow's price without submitting (free); frames and refs are not
     uploaded for it, since they do not change the price.
     Returns file paths, media ids and the credits Flow stated.
@@ -244,6 +251,7 @@ async def flow_generate_video(
         size,
         max_credits,
         dry_run,
+        download,
     )
     async with Studio(_profile(profile)) as studio:
         return await studio.video(request)
@@ -528,6 +536,25 @@ async def flow_use_project(project_id: str, profile: str | None = None) -> dict[
 
 
 @tool
+async def flow_job(job_id: str, profile: str | None = None) -> dict[str, Any]:
+    """One job's request, state, media ids and files, from the local record (no browser)."""
+    row = Store().job(job_id)
+    if row is None or row["profile"] != _profile(profile):
+        raise ValueError(f"no job {job_id!r} for this profile; flow_status lists recent ones")
+    return job_record(row)
+
+
+@tool
+async def flow_recover(
+    job_id: str, out_dir: str | None = None, size: str | None = None, profile: str | None = None
+) -> dict[str, Any]:
+    """Fetch what a failed or interrupted image or video job made, without generating (or
+    paying) again."""
+    async with Studio(_profile(profile)) as studio:
+        return await studio.recover(job_id, _out(out_dir), size)
+
+
+@tool
 async def flow_credits(profile: str | None = None) -> dict[str, Any]:
     """The account's Flow credit balance, read live (free)."""
     name = _profile(profile)
@@ -561,5 +588,8 @@ async def flow_status(profile: str | None = None, limit: int = 10) -> dict[str, 
     }
 
 
-def run() -> None:
+def run(*, no_spend: bool = False) -> None:
+    if no_spend:
+        for name in SPENDING:
+            server.remove_tool(name)
     server.run("stdio")

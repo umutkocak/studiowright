@@ -57,6 +57,8 @@ class ImageResult:
     recovered: bool = False
     #: ``url`` serves Flow's re-encoded copy; the original's URL could not be had.
     reencoded: bool = False
+    #: The original file's size, where Flow's record says.
+    size_bytes: int | None = None
 
 
 def account_credits(payload: Any) -> int | None:
@@ -168,6 +170,10 @@ class MediaRecord:
     url: str | None = None
     width: int | None = None
     height: int | None = None
+    #: The original file's size.
+    size_bytes: int | None = None
+    #: Flow's own words for a failure.
+    error: str | None = None
 
 
 def media_records(payload: Any, project_id: str | None = None) -> list[MediaRecord]:
@@ -196,6 +202,10 @@ def media_records(payload: Any, project_id: str | None = None) -> list[MediaReco
             created = _stamp(details[0])
         if len(details) > 8 and isinstance(details[8], list) and details[8]:
             status = details[8][0] if isinstance(details[8][0], int) else None
+        error = None
+        if status is not None and len(details[8]) > 1 and isinstance(details[8][1], list):
+            error = next((t for t in strings(details[8][1]) if t.strip()), None)
+        size = details[13] if len(details) > 13 and type(details[13]) is int else None
         clip = len(node) > 7 and isinstance(node[7], list)
         prefix = VIDEO_URL_PREFIX if clip else IMAGE_URL_PREFIX
         urls = [text for text in strings(node) if text.startswith(prefix)] or [
@@ -207,7 +217,15 @@ def media_records(payload: Any, project_id: str | None = None) -> list[MediaReco
             if isinstance(pair, list) and len(pair) == 2 and all(type(n) is int for n in pair):
                 width, height = pair
         found[node[0]] = MediaRecord(
-            node[0], node[2], status, created, urls[0] if urls else None, width, height
+            node[0],
+            node[2],
+            status,
+            created,
+            urls[0] if urls else None,
+            width,
+            height,
+            size or None,
+            error,
         )
     return list(found.values())
 

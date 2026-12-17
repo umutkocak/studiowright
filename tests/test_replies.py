@@ -167,3 +167,12 @@ def test_account_credits() -> None:
     assert r.account_credits([True, 1]) is None
     assert r.account_credits([]) is None
     assert r.account_credits({"credits": 5}) is None
+
+
+def test_media_records_carry_the_files_size_and_flows_reason() -> None:
+    done = r.media_records([[served_record(IMG, 3, [2720, 1530])]], PROJECT)[0]
+    assert (done.size_bytes, done.error) == (2_737_280, None)
+    failed = served_record(IMG, 4, None)
+    failed[5][8] = [4, [3, "The prompt may violate our policies."]]
+    record = r.media_records([[failed]], PROJECT)[0]
+    assert (record.status, record.error) == (4, "The prompt may violate our policies.")

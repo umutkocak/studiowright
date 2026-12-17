@@ -7,14 +7,17 @@ and closed again, and the project page is reloaded at most twice.
 
 from __future__ import annotations
 
+import json
 import re
 import time
+import urllib.request
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 
-from playwright.async_api import Locator, Page
+from playwright.async_api import Page
 
-from studiowright import paths
+from studiowright import __version__, paths
+from studiowright.errors import FlowError
 from studiowright.flow import selectors as s
 from studiowright.flow.options import (
     COUNTS,
@@ -27,9 +30,24 @@ from studiowright.flow.options import (
     VideoOptions,
     count_pattern,
 )
-from studiowright.flow.page import GRID_TILES_JS, SCROLL_TOP_JS, FlowError, FlowPage
+from studiowright.flow.page import GRID_TILES_JS, SCROLL_TOP_JS, FlowPage
 
 OK, WARN, FAIL = "ok", "warn", "fail"
+
+
+RELEASES = "https://api.github.com/repos/umutkocak/studiowright/releases/latest"
+
+
+def newer_release(current: str = __version__, timeout_s: float = 4) -> str | None:
+    """The latest release's version when it is newer than ``current``. Only the doctor asks;
+    nothing else in StudioWright contacts anyone but Google."""
+    try:
+        with urllib.request.urlopen(RELEASES, timeout=timeout_s) as reply:
+            latest = str(json.loads(reply.read())["tag_name"]).lstrip("v")
+        ours, theirs = (tuple(map(int, v.split("."))) for v in (current, latest))
+    except (OSError, ValueError, KeyError):
+        return None  # offline, rate-limited, or a version we cannot compare
+    return latest if theirs > ours else None
 
 
 @dataclass(frozen=True)
@@ -112,22 +130,6 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
 
     direct = await flow.direct()
 
-    async def image_pane() -> Locator:
-        if direct:
-            await flow._enter_command(s.MODE_IMAGE)
-        pane = await flow._settings_pane()
-        if not direct:
-            await flow._radio(pane, icon=s.MODE_IMAGE)
-        return pane
-
-    async def video_pane() -> Locator:
-        if direct:
-            await flow._enter_command(s.MODE_VIDEO)
-        pane = await flow._settings_pane()
-        if not direct:
-            await flow._radio(pane, icon=s.MODE_VIDEO)
-        return pane
-
     async def prompt_box() -> str:
         if direct:
             await flow._enter_command(s.MODE_IMAGE)
@@ -141,25 +143,8 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
         layout = "direct layout (slash commands)" if direct else "classic layout"
         return f"{layout}: text field, generate button, media picker with search and upload"
 
-    async def offered_models(open_pane: Callable[[], Awaitable[Locator]]) -> dict[str, str]:
-        """Each entry's model name and its caption (e.g. when Flow retires the model)."""
-        pane = await open_pane()
-        await pane.locator(s.MODEL_MENU_BUTTON).first.click()
-        items = page.locator(s.MENU_ITEM)
-        await items.first.wait_for(state="visible", timeout=5000)
-        offered: dict[str, str] = {}
-        for index in range(await items.count()):
-            item = items.nth(index)
-            name = item.locator(s.MODEL_LABEL)
-            text = await (name.first if await name.count() else item).inner_text()
-            caption = item.locator(s.MODEL_CAPTION)
-            note = await caption.first.inner_text() if await caption.count() else ""
-            offered[" ".join(text.split())] = " ".join(note.split())
-        await close_popups()
-        return offered
-
     async def image_options() -> str:
-        pane = await image_pane()
+        pane = await flow.mode_pane(image=True)
         radios = pane.locator(s.RADIO)
         offered = await flow.aspect_values(pane)
         if offered is not None:
@@ -183,7 +168,7 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
 
     async def nano_banana_3() -> str | tuple[str, str]:
         await flow.apply_image_options(ImageOptions.build(ImageModel.NANO_BANANA_3))
-        pane = await image_pane()
+        pane = await flow.mode_pane(image=True)
         levels = await pane.locator(s.THINKING_RADIO).count()
         sizes = await pane.locator(s.RADIO).filter(has_text=re.compile(r"^\s*[12]k\s*$")).count()
         await close_popups()
@@ -191,10 +176,8 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
             return WARN, "this account offers no 1k/2k or no thinking level for Nano Banana 3"
         return "1k/2k and three thinking levels"
 
-    async def models(
-        open_pane: Callable[[], Awaitable[Locator]], known: Sequence[ImageModel | VideoModel]
-    ) -> str | tuple[str, str]:
-        offered = await offered_models(open_pane)
+    async def models(known: Sequence[ImageModel | VideoModel]) -> str | tuple[str, str]:
+        offered = await flow.offered_models(image=isinstance(known[0], ImageModel))
         missing = missing_labels(
             list(offered), [m.label for m in known if m not in RETIRED and m not in LEAVING]
         )
@@ -293,10 +276,10 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
     await step("image options", image_options)  # also leaves the prompt box in image mode
     await step("prompt box", prompt_box)
     await step("Nano Banana 3 options", nano_banana_3)
-    await step("image models", lambda: models(image_pane, list(ImageModel)))
+    await step("image models", lambda: models(list(ImageModel)))
     await step("video options and price", video_options)
     await step("video frames", frames)
-    await step("video models", lambda: models(video_pane, list(VideoModel)))
+    await step("video models", lambda: models(list(VideoModel)))
     await flow.reset()
     await step("grid and tile menu", grid)
     await step("credit balance", balance)

@@ -12,6 +12,7 @@ from typing import Any
 
 from playwright.async_api import Page
 
+from studiowright.errors import NotSignedIn
 from studiowright.flow import batchexecute as be
 
 #: ``jHPbke`` creates a project; ``as29s`` gives one medium's record with fresh signed URLs;
@@ -41,10 +42,6 @@ async ([url, body]) => {
   return { status: response.status, text: await response.text() };
 }
 """
-
-
-class NotSignedIn(RuntimeError):
-    """The page carries no signed-in session."""
 
 
 async def call(page: Page, rpc_id: str, payload: Any, source_path: str = "/") -> Any:

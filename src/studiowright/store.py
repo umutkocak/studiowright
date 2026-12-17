@@ -6,6 +6,7 @@ busy timeout instead of a long-lived connection.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -35,10 +36,16 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE TABLE IF NOT EXISTS pacing (
     profile TEXT PRIMARY KEY, next_free REAL NOT NULL DEFAULT 0,
-    cooldown_until REAL NOT NULL DEFAULT 0, refusals INTEGER NOT NULL DEFAULT 0
+    cooldown_until REAL NOT NULL DEFAULT 0, refusals INTEGER NOT NULL DEFAULT 0,
+    streak INTEGER NOT NULL DEFAULT 0, last_refusal REAL NOT NULL DEFAULT 0,
+    last_submit REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+
+
+#: Columns added in v0.4.0, for databases made before it.
+ADDED_PACING_COLUMNS = {"streak": "INTEGER", "last_refusal": "REAL", "last_submit": "REAL"}
 
 
 @dataclass(frozen=True)
@@ -58,6 +65,14 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            known = {row["name"] for row in db.execute("PRAGMA table_info(pacing)")}
+            for column, kind in ADDED_PACING_COLUMNS.items():
+                if column not in known:
+                    # Two processes can start at once; the second finds the column there.
+                    with contextlib.suppress(sqlite3.OperationalError):
+                        db.execute(
+                            f"ALTER TABLE pacing ADD COLUMN {column} {kind} NOT NULL DEFAULT 0"
+                        )
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -79,6 +94,11 @@ class Store:
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
+
+    def compact(self) -> None:
+        """Give the space of deleted rows back to the disk."""
+        with self.connect() as db:
+            db.execute("VACUUM")
 
     # --- settings ---------------------------------------------------------------------
     def get_setting(self, key: str) -> str | None:
@@ -233,12 +253,15 @@ class Store:
         with self.connect() as db:
             db.execute(f"UPDATE jobs SET {columns} WHERE id = ?", (*fields.values(), job_id))
 
-    def mark_interrupted(self, profile: str) -> int:
+    def mark_interrupted(self, profile: str, *, music: bool) -> int:
+        """Close the books on jobs whose process died. Flow and Flow Music run side by side
+        under locks of their own, so each side only speaks for its own jobs."""
         with self.connect() as db:
             cursor = db.execute(
                 "UPDATE jobs SET status = 'interrupted', finished = ? "
-                "WHERE profile = ? AND status IN ('queued', 'running')",
-                (time.time(), profile),
+                "WHERE profile = ? AND status IN ('queued', 'running') "
+                "AND (kind LIKE 'music%') = ?",
+                (time.time(), profile, music),
             )
         return cursor.rowcount
 
@@ -258,3 +281,19 @@ def _asset(row: sqlite3.Row) -> Asset:
     return Asset(
         row["project_id"], row["media_id"], row["kind"], row["name"], row["sha256"], row["source"]
     )
+
+
+def job_record(row: sqlite3.Row) -> dict[str, Any]:
+    """A job as plain data, with its request and result unpacked."""
+    ended = row["finished"] and row["started"]
+    return {
+        "job_id": row["id"],
+        "kind": row["kind"],
+        "status": row["status"],
+        "project_id": row["project_id"],
+        "created": row["created"],
+        "seconds": round(row["finished"] - row["started"], 1) if ended else None,
+        "request": json.loads(row["params"]),
+        "result": json.loads(row["result"]) if row["result"] else None,
+        "error": row["error"],
+    }

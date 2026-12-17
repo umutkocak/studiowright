@@ -17,18 +17,22 @@ job in the same batch (its first result is used); so does a music job's ``song``
 results become ``V03-1``, ``V03-2``), and a video job's ``start_name`` names its start frame
 there too (``I03``), so a person can find a shot in Flow by eye.
 Results are appended to ``<batch>.results.jsonl``; running the batch again skips jobs that
-already finished.
+already finished, and fetches what a job had made when only its delivery failed. After an
+unusual-activity refusal the batch waits for the cooldown to end and goes on.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from studiowright.errors import CoolingDown, UnusualActivity, describe
 from studiowright.flow.options import ImageOptions, OptionError, VideoOptions
 from studiowright.music.options import (
     MUSIC_ACTIONS,
@@ -139,6 +143,42 @@ def finished(results: Path) -> dict[str, dict[str, Any]]:
                 if record.get("status") == "done":
                     done[record["id"]] = record
     return done
+
+
+def undelivered(results: Path) -> dict[str, str]:
+    """Batch id -> job id of jobs whose last run submitted something but lost the files."""
+    lost: dict[str, str] = {}
+    if results.exists():
+        for line in results.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                record = json.loads(line)
+                details = record.get("details") or {}
+                lost.pop(record["id"], None)
+                if details.get("next_step") == "recover" and details.get("job_id"):
+                    lost[record["id"]] = details["job_id"]
+    return lost
+
+
+#: Refusals in a row after which a batch stops instead of waiting again.
+MAX_REFUSALS = 3
+
+
+async def _patiently(
+    run: Callable[[], Awaitable[dict[str, Any]]], on_wait: Callable[[float], None] | None
+) -> dict[str, Any]:
+    """Run a job; when the profile has to cool down, wait for that and run it again. Nothing
+    was submitted or charged in that case."""
+    refusals = 0
+    while True:
+        try:
+            return await run()
+        except (CoolingDown, UnusualActivity) as exc:
+            refusals += isinstance(exc, UnusualActivity)
+            if on_wait is None or refusals >= MAX_REFUSALS:
+                raise
+            pause = (exc.retry_after_s or 60) + 5
+            on_wait(pause)
+            await asyncio.sleep(pause)
 
 
 def _resolve(value: str | None, done: dict[str, dict[str, Any]]) -> str | None:
@@ -282,12 +322,17 @@ async def run_batch(
     *,
     run_music: Callable[[MusicJob], Awaitable[dict[str, Any]]] | None = None,
     rename: Callable[[dict[str, str], str | None], Awaitable[dict[str, Any]]] | None = None,
+    recover: Callable[[str, Path | None, str | None], Awaitable[dict[str, Any]]] | None = None,
     keep_going: bool = False,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_wait: Callable[[float], None] | None = None,
 ) -> BatchSummary:
+    """``on_wait`` is told how long the batch pauses for a cooldown; without it a refusal
+    fails the job."""
     jobs = load_jobs(batch)
     results = results_path(batch)
     done = finished(results)
+    lost = undelivered(results)
     summary = BatchSummary(total=len(jobs))
     for job in jobs:
         if job["id"] in done:
@@ -301,10 +346,12 @@ async def run_batch(
                 if run_music is None:
                     raise BatchError("this runner cannot make music")
                 result = await run_music(request)
+            elif recover is not None and job["id"] in lost:
+                result = await recover(lost[job["id"]], request.out_dir, request.size)
             elif isinstance(request, ImageRequest):
-                result = await run_image(request)
+                result = await _patiently(partial(run_image, request), on_wait)
             else:
-                result = await run_video(request)
+                result = await _patiently(partial(run_video, request), on_wait)
             record.update(status="done", result=result)
             done[job["id"]] = record
             summary.done += 1
@@ -322,7 +369,9 @@ async def run_batch(
             record.update(status="invalid", error=str(exc))
             summary.failed += 1
         except Exception as exc:
-            record.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+            record.update(
+                status="failed", error=f"{type(exc).__name__}: {exc}", details=describe(exc)
+            )
             summary.failed += 1
         record["seconds"] = round(time.time() - started, 1)
         with results.open("a", encoding="utf-8") as handle:

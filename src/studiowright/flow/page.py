@@ -23,6 +23,19 @@ from playwright.async_api import CDPSession, FileChooser, Locator, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from studiowright.browser import ChromeSession, DownloadCatcher, ensure_rendering
+from studiowright.errors import (
+    AssetNotFound,
+    FlowError,
+    GenerationRefused,
+    NotDelivered,
+    NotReady,
+    NotSignedIn,
+    PageChanged,
+    PartialUpload,
+    QuotaReached,
+    UnusualActivity,
+    UpscaleRefused,
+)
 from studiowright.flow import batchexecute as be
 from studiowright.flow import replies, rpc
 from studiowright.flow import selectors as s
@@ -63,40 +76,6 @@ _REASON = re.compile(r"\b(?:[A-Z]+_)*(?:ERROR|UNUSUAL)_[A-Z_]+\b")
 CHAT_GRACE_S = 60
 
 
-class FlowError(RuntimeError):
-    """Flow did not do what was asked."""
-
-
-class UnusualActivity(FlowError):
-    """Flow refused with an unusual-activity error; the profile must cool down."""
-
-
-class GenerationRefused(FlowError):
-    """Flow refused the generation, e.g. for its content policy."""
-
-
-class UpscaleRefused(FlowError):
-    """Flow refused to upscale a download; ``unusual`` when it was an unusual-activity
-    refusal, after which upscales must pause."""
-
-    def __init__(self, message: str, unusual: bool) -> None:
-        super().__init__(message)
-        self.unusual = unusual
-
-
-class PartialUpload(FlowError):
-    """Some files of an upload finished and some did not; ``results`` are the finished ones,
-    so they can be recorded and not uploaded again."""
-
-    def __init__(self, message: str, results: list[replies.UploadResult]) -> None:
-        super().__init__(message)
-        self.results = results
-
-
-class AssetNotFound(FlowError):
-    """The media id is not on this project's grid."""
-
-
 @dataclass(frozen=True)
 class VideoClip:
     media_id: str
@@ -104,6 +83,8 @@ class VideoClip:
     workflow_id: str | None = None
     #: ``url`` serves Flow's re-encoded copy; the original's URL could not be had.
     reencoded: bool = False
+    #: The original file's size, where Flow's record says.
+    size_bytes: int | None = None
 
 
 #: How long Flow may upscale before the sized download begins.
@@ -341,7 +322,29 @@ class ReplyWatch:
 def _raise_for_refusal(exc: be.RpcError) -> None:
     if any(UNUSUAL in reason for reason in exc.reasons):
         raise UnusualActivity(str(exc)) from exc
+    if any("QUOTA" in reason for reason in exc.reasons):
+        raise QuotaReached(
+            f"the account's quota for this model is used up for now ({exc}); "
+            "try another model, or again tomorrow"
+        ) from exc
     raise GenerationRefused(str(exc)) from exc
+
+
+#: A page left open this long, and idle this long, is loaded again before a job. Over 9,000
+#: recorded submits the number per hour made no difference, but after hours of idling an open
+#: page was refused as "unusual activity" in 14 of 20 clips, against 1 in 20 in a running
+#: series; and half of all clips were refused again when the same page was used right after
+#: a cooldown.
+PAGE_MAX_AGE_S = 20 * 60
+PAGE_MAX_IDLE_S = 10 * 60
+
+
+def is_stale(loaded_at: float, now: float, last_submit: float, last_refusal: float) -> bool:
+    """Whether a page loaded at ``loaded_at`` should be loaded again before submitting."""
+    if loaded_at < last_refusal:
+        return True
+    idle_since = max(loaded_at, last_submit)
+    return now - loaded_at > PAGE_MAX_AGE_S and now - idle_since > PAGE_MAX_IDLE_S
 
 
 class FlowPage:
@@ -354,8 +357,10 @@ class FlowPage:
         self.names: dict[str, str] = {}
         #: Where media sit in the newest-first grid (0 top, 1 bottom), where known.
         self.positions: dict[str, float] = {}
-        #: Flow's credit balance after the last video submit, when its reply says.
+        #: Flow's credit balance after the last clip.
         self.credits_left: int | None = None
+        #: Set when the generate button is pressed: from then on credits may be spent.
+        self.submitted = False
 
     @property
     def session(self) -> ChromeSession:
@@ -395,10 +400,11 @@ class FlowPage:
                 if await self._shown(selector):
                     await self.page.locator(selector).first.click()
             if time.monotonic() > deadline:
-                raise FlowError(
-                    f"the Flow project did not become ready ({self.page.url}); "
-                    "is the profile signed in?"
-                )
+                if not (await self.page.evaluate(rpc.SESSION_JS))["csrf"]:
+                    raise NotSignedIn(
+                        "this profile is not signed in to Flow; run `sw stop`, then `sw auth login`"
+                    )
+                raise PageChanged(f"the Flow project did not become ready ({self.page.url})")
             await asyncio.sleep(0.25)
 
     async def _shown(self, selector: str) -> bool:
@@ -442,8 +448,23 @@ class FlowPage:
             await option.click()
             await self.page.locator(s.SETTINGS_BUTTON).first.wait_for(state="visible", timeout=5000)
         except PlaywrightTimeout as exc:
-            raise FlowError(f"Flow's prompt box offers no direct command ({icon})") from exc
+            raise PageChanged(f"Flow's prompt box offers no direct command ({icon})") from exc
         await self.page.wait_for_timeout(200)
+
+    async def loaded_at(self) -> float:
+        """When this page was loaded (seconds since the epoch)."""
+        return float(await self.page.evaluate("() => performance.timeOrigin")) / 1000
+
+    async def freshen(self, last_submit: float, last_refusal: float) -> bool:
+        """Load a stale page again (see :func:`is_stale`); True when it was."""
+        loaded = await self.loaded_at()
+        if not is_stale(loaded, time.time(), last_submit, last_refusal):
+            return False
+        log.info(
+            "the page has been open for %.0f min; loading it again", (time.time() - loaded) / 60
+        )
+        await self.reload()
+        return True
 
     async def reload(self) -> None:
         await self.page.goto(self.url, wait_until="domcontentloaded")
@@ -482,6 +503,39 @@ class FlowPage:
         await pane.first.wait_for(state="visible", timeout=3000)
         return pane.first
 
+    async def mode_pane(self, *, image: bool) -> Locator:
+        """The settings pane of image or video mode, in either layout."""
+        icon = s.MODE_IMAGE if image else s.MODE_VIDEO
+        direct = await self.direct()
+        if direct:
+            await self._enter_command(icon)
+        pane = await self._settings_pane()
+        if not direct:
+            await self._radio(pane, icon=icon)
+        return pane
+
+    async def offered_models(self, *, image: bool) -> dict[str, str]:
+        """Each model in the menu, with Flow's note beside it (e.g. when it is withdrawn)."""
+        pane = await self.mode_pane(image=image)
+        await pane.locator(s.MODEL_MENU_BUTTON).first.click()
+        items = self.page.locator(s.MENU_ITEM)
+        await items.first.wait_for(state="visible", timeout=5000)
+        offered: dict[str, str] = {}
+        for index in range(await items.count()):
+            item = items.nth(index)
+            name = item.locator(s.MODEL_LABEL)
+            text = await (name.first if await name.count() else item).inner_text()
+            note = item.locator(s.MODEL_CAPTION)
+            # Some names carry a decorative emoji.
+            label = " ".join(re.sub(r"^[^\w]+", "", text).split())
+            offered[label] = (
+                " ".join((await note.first.inner_text()).split()) if await note.count() else ""
+            )
+        await self.page.keyboard.press("Escape")
+        await self.page.wait_for_timeout(200)
+        await self._close_pane()
+        return offered
+
     async def _radio(
         self, pane: Locator, *, icon: str | None = None, text: str | re.Pattern[str] | None = None
     ) -> None:
@@ -492,7 +546,7 @@ class FlowPage:
             else radios.filter(has_text=text)
         )
         if not await target.count():
-            raise FlowError(f"Flow offers no option {icon or text!r} here")
+            raise PageChanged(f"Flow offers no option {icon or text!r} here")
         await self._check(target.first)
 
     async def _check(self, radio: Locator) -> None:
@@ -509,7 +563,7 @@ class FlowPage:
                 return
             await self.page.mouse.click(5, 5)
             await self.page.wait_for_timeout(150)
-        raise FlowError("Flow's settings pane stayed open; nothing was submitted")
+        raise PageChanged("Flow's settings pane stayed open; nothing was submitted")
 
     async def _model(self, pane: Locator, model: ImageModel | VideoModel) -> None:
         label = model.label
@@ -550,7 +604,7 @@ class FlowPage:
         async def current() -> int:
             match = re.match(r"\s*(\d+)", await shown.inner_text())
             if match is None:
-                raise FlowError("the duration slider shows no length")
+                raise PageChanged("the duration slider shows no length")
             return int(match.group(1))
 
         await slider.focus()
@@ -625,12 +679,7 @@ class FlowPage:
             raise FlowError(f"this account offers no {what} choice for the model")
 
     async def apply_image_options(self, options: ImageOptions) -> None:
-        direct = await self.direct()
-        if direct:
-            await self._enter_command(s.MODE_IMAGE)
-        pane = await self._settings_pane()
-        if not direct:
-            await self._radio(pane, icon=s.MODE_IMAGE)
+        pane = await self.mode_pane(image=True)
         await self._model(pane, options.model)
         await self._aspect(pane, options.aspect)
         await self._preset(
@@ -825,7 +874,7 @@ class FlowPage:
         deadline = time.monotonic() + timeout_s
         while await self.attachments() < at_least:
             if time.monotonic() > deadline:
-                raise FlowError("the reference did not attach to the prompt box")
+                raise PageChanged("the reference did not attach to the prompt box")
             await asyncio.sleep(0.05)
 
     async def attach_reference(self, media_id: str) -> None:
@@ -893,11 +942,19 @@ class FlowPage:
         await self._pick(match.first)
 
     # --- generate ---------------------------------------------------------------------
+    async def check_attached(self, expected: int) -> None:
+        """Nothing is submitted with a frame or reference missing from the prompt box."""
+        found = await self.attachments()
+        if found != expected:
+            raise PageChanged(
+                f"the prompt box holds {found} of {expected} references; nothing was submitted"
+            )
+
     async def _type_and_submit(self, prompt: str) -> None:
         if await self.direct() and not await self._command():
             # Without a command the prompt would go to Flow's agent, which plans (and
             # spends) on its own.
-            raise FlowError("Flow's prompt box lost its direct command; nothing was submitted")
+            raise PageChanged("Flow's prompt box lost its direct command; nothing was submitted")
         composer = self.page.locator(s.COMPOSER).first
         await composer.click()
         await self.page.keyboard.press("Control+End")
@@ -908,8 +965,9 @@ class FlowPage:
             if await self.page.locator(s.CREDITS_WARNING).count():
                 raise FlowError("Flow reports there are not enough credits for this generation")
             if time.monotonic() > deadline:
-                raise FlowError("the generate button stayed disabled")
+                raise PageChanged("the generate button stayed disabled")
             await asyncio.sleep(0.05)
+        self.submitted = True
         await submit.click()
 
     async def _follow(
@@ -994,9 +1052,10 @@ class FlowPage:
                 done = [r for r in records.values() if r.status == replies.STATUS_DONE]
                 if failed and len(failed) + len(done) == len(records):
                     if not done:
+                        said = f": {failed[0].error}" if failed[0].error else ""
                         raise GenerationRefused(
                             f"Flow reported the {what} failed (status {failed[0].status})"
-                            + await self._failure_reason()
+                            + (said or await self._failure_reason())
                         )
                     log.warning("%d of %d failed: %s", len(failed), len(records), failed)
                     return done, []
@@ -1010,11 +1069,13 @@ class FlowPage:
                 if lost and what == "image" and not records:
                     break  # the project's own list still has the image
         if records:
-            pending = " ".join(i for i, r in records.items() if r not in done)
-            raise FlowError(
+            pending = [i for i, r in records.items() if r not in done]
+            late = NotReady(
                 f"the {what} was not ready within {timeout_s:.0f} s; "
-                f"it may still finish: sw download {pending}"
+                f"it may still finish: sw download {' '.join(pending)}"
             )
+            late.media_ids = list(records)
+            raise late
         return [], []
 
     async def _failure_reason(self) -> str:
@@ -1065,10 +1126,11 @@ class FlowPage:
                     record.workflow_id,
                     recovered=recovered,
                     reencoded=reencoded,
+                    size_bytes=record.size_bytes,
                 )
             )
         if not results:
-            raise FlowError(
+            raise NotReady(
                 f"no readable image reply within {timeout_s:.0f} s, "
                 "and no new image is in the project"
             )
@@ -1119,13 +1181,15 @@ class FlowPage:
         """
         records, _ = await self._follow(prompt, "clip", timeout_s, on_ids)
         if not records:
-            raise FlowError(f"the clip was not ready within {timeout_s:.0f} s")
+            raise NotReady(f"the clip was not ready within {timeout_s:.0f} s")
         with contextlib.suppress(Exception):
             self.credits_left = await self.credits()
         clips = []
         for record in records:
             url, reencoded = await self.file_url(record, "video")
-            clips.append(VideoClip(record.media_id, url, record.workflow_id, reencoded))
+            clips.append(
+                VideoClip(record.media_id, url, record.workflow_id, reencoded, record.size_bytes)
+            )
         return clips
 
     async def credits(self) -> int | None:
@@ -1150,7 +1214,7 @@ class FlowPage:
         for attempt in range(3):
             try:
                 _record, urls = await self.medium(record.media_id)
-            except (FlowError, rpc.NotSignedIn) as exc:
+            except FlowError as exc:
                 problem = str(exc)
             else:
                 if kind in urls:
@@ -1158,7 +1222,9 @@ class FlowPage:
             await asyncio.sleep(1 + attempt)
         copy = replies.served_url(record.url, kind) if record.url else None
         if copy is None:
-            raise FlowError(f"{kind} {record.media_id} is done, but {problem}")
+            missing = NotDelivered(f"{kind} {record.media_id} is done, but {problem}")
+            missing.media_ids = [record.media_id]
+            raise missing
         log.warning("no original for %s (%s); using Flow's copy", record.media_id, problem)
         return copy, True
 
@@ -1201,9 +1267,9 @@ class FlowPage:
             deadline = time.monotonic() + 45
             while await button.is_disabled():
                 if time.monotonic() > deadline:
-                    raise FlowError("the download button stayed disabled in the edit view")
+                    raise PageChanged("the download button stayed disabled in the edit view")
                 await asyncio.sleep(0.25)
-            async with DownloadCatcher(self.session, folder) as catcher:
+            async with DownloadCatcher(self.session, folder, self.page) as catcher:
                 await button.click()
                 # Uploads have no size menu: the button saves the original straight away.
                 if await catcher.started(2.5):
@@ -1254,14 +1320,27 @@ class FlowPage:
                 await self.page.goto(self.url, wait_until="domcontentloaded")
                 await self.ready()
 
-    async def download(self, url: str, target: Path) -> Path:
-        response = await self.page.context.request.get(url)
-        if response.status != 200:
-            raise FlowError(f"download failed with HTTP {response.status}")
-        body = await response.body()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(body)
-        return target
+    async def download(self, url: str, target: Path, size_bytes: int | None = None) -> Path:
+        """Save a file under its real suffix. A download that is empty, cut short or not a
+        media file is tried once more and never left on disk."""
+        problem = ""
+        for attempt in (1, 2):
+            response = await self.page.context.request.get(url)
+            body = await response.body()
+            suffix = suffix_for(body[:12], "")
+            if response.status != 200:
+                problem = f"HTTP {response.status}"
+            elif not suffix:
+                problem = f"{len(body)} bytes that are no image or clip"
+            elif size_bytes and len(body) != size_bytes:
+                problem = f"{len(body)} of {size_bytes} bytes"
+            else:
+                target = target.with_suffix(suffix)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(body)
+                return target
+            log.info("download of %s (try %d): %s", target.name, attempt, problem)
+        raise NotDelivered(f"the download of {target.name} failed: {problem}")
 
 
 _PRICE = re.compile(
@@ -1284,4 +1363,8 @@ def suffix_for(body_start: bytes, default: str) -> str:
         return ".jpg"
     if body_start[4:8] == b"ftyp":
         return ".mp4"
+    if body_start[:4] == b"RIFF" and body_start[8:12] == b"WEBP":
+        return ".webp"
+    if body_start[:4] == b"GIF8":
+        return ".gif"
     return default

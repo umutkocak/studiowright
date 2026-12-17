@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import contextlib
+import io
+
 from studiowright.doctor import FAIL, OK, WARN, Doctor, missing_labels
 from studiowright.flow.options import ImageModel
 
@@ -35,3 +38,17 @@ def test_missing_labels_match_the_end_of_menu_entries() -> None:
     assert missing_labels(offered, wanted) == ["Nano Banana 3", "Nano Banana 2 Lite"]
     # "Nano Banana 2" must not count as offered because "Nano Banana 2.1" is.
     assert missing_labels(["Nano Banana 2.1"], ["Nano Banana 2"]) == ["Nano Banana 2"]
+
+
+def test_newer_release_compares_versions_and_survives_being_offline(monkeypatch) -> None:
+    from studiowright import doctor
+
+    def answer(body: bytes):
+        return lambda *_args, **_kwargs: contextlib.nullcontext(io.BytesIO(body))
+
+    monkeypatch.setattr(doctor.urllib.request, "urlopen", answer(b'{"tag_name": "v0.10.0"}'))
+    assert doctor.newer_release("0.9.1") == "0.10.0"
+    assert doctor.newer_release("0.10.0") is None
+    assert doctor.newer_release("0.11.0") is None
+    monkeypatch.setattr(doctor.urllib.request, "urlopen", answer(b"{}"))
+    assert doctor.newer_release("0.9.1") is None

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from studiowright import batch as b
+from studiowright.errors import NotReady, UnusualActivity
 from studiowright.studio import ImageRequest, VideoRequest, already_at
 
 
@@ -127,3 +128,55 @@ def test_an_image_that_is_already_large_enough_is_not_upscaled() -> None:
     assert not already_at("4K", 2720, 1530)
     assert not already_at("2K", None, None)
     assert not already_at("1080p", 2720, 1530)
+
+
+async def test_a_batch_waits_out_a_cooldown_and_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write(tmp_path, [{"id": i, "kind": "image", "prompt": i} for i in "ab"])
+    naps: list[float] = []
+    monkeypatch.setattr(b.asyncio, "sleep", lambda s: _nap(naps, s))
+    refusal = UnusualActivity("unusual")
+    refusal.retry_after_s = 1800
+    outcomes: list[Any] = [refusal, {"media_ids": ["1"]}, {"media_ids": ["2"]}]
+
+    async def image(_request: ImageRequest) -> dict[str, Any]:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    told: list[float] = []
+    summary = await b.run_batch(path, image, image, on_wait=told.append)
+    assert (summary.done, summary.failed) == (2, 0)
+    assert told == naps == [1805]
+
+    # Refused again and again: the batch gives up instead of waiting for ever.
+    outcomes[:] = [refusal] * b.MAX_REFUSALS
+    again = write(tmp_path, [{"id": "c", "kind": "image", "prompt": "c"}])
+    summary = await b.run_batch(again, image, image, on_wait=told.append)
+    assert summary.failed == 1 and not outcomes
+
+
+async def _nap(naps: list[float], seconds: float) -> None:
+    naps.append(seconds)
+
+
+async def test_a_paid_job_whose_files_were_lost_is_fetched_not_repeated(tmp_path: Path) -> None:
+    path = write(tmp_path, [{"id": "clip", "kind": "video", "prompt": "x"}])
+    lost = NotReady("not ready within 600 s")
+    lost.job_id = "job-1"
+    runs = []
+
+    async def video(_request: Any) -> dict[str, Any]:
+        runs.append(1)
+        raise lost
+
+    async def recover(job_id: str, _out: Path | None, _size: str | None) -> dict[str, Any]:
+        assert job_id == "job-1"
+        return {"media_ids": ["m"], "files": ["clip.mp4"]}
+
+    assert (await b.run_batch(path, video, video, recover=recover)).failed == 1
+    summary = await b.run_batch(path, video, video, recover=recover)
+    assert summary.done == 1 and len(runs) == 1
+    assert (await b.run_batch(path, video, video, recover=recover)).skipped == 1

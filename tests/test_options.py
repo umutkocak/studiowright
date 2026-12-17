@@ -135,3 +135,10 @@ def test_omni_1_2_takes_any_whole_second_from_3_to_15(monkeypatch) -> None:
     assert o.VideoModel.OMNI_FLASH.durations == (4, 6, 8, 10)
     with pytest.raises(o.OptionError, match=r"\(4, 6, 8, 10\)"):
         o.VideoOptions.build(model="omni-flash", duration=5)
+
+
+def test_model_table_marks_what_flow_has_withdrawn() -> None:
+    states = {row["model"]: row["state"] for row in o.model_table()}
+    assert states["omni-flash"] == "inactive" and states["omni-flash-1.2"] == "active"
+    assert states["nano-banana-pro"] == "leaving"
+    assert len(states) == len(o.ImageModel) + len(o.VideoModel)

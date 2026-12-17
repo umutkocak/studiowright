@@ -66,6 +66,9 @@ async def test_generation_persists_before_download_and_keeps_ids_on_failure(
     monkeypatch.setattr(studio.governor, "wait_turn", AsyncMock())
     flow = SimpleNamespace(
         reset=AsyncMock(),
+        freshen=AsyncMock(),
+        check_attached=AsyncMock(),
+        submitted=True,
         apply_image_options=AsyncMock(),
         apply_video_options=AsyncMock(return_value=10),
         credits_left=None,

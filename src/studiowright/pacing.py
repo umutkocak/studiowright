@@ -14,6 +14,7 @@ import random
 import time
 from dataclasses import dataclass
 
+from studiowright.errors import CoolingDown
 from studiowright.store import Store
 
 
@@ -57,6 +58,14 @@ class PaceSettings:
         )
 
 
+STATUS_FIELDS = (
+    "next_free",
+    "cooldown_until",
+    "refusals",
+    "streak",
+    "last_refusal",
+    "last_submit",
+)
 PACE_FIELDS = ("gap_s", "jitter_s", "cooldown_s")
 
 
@@ -80,15 +89,8 @@ def save_pace(store: Store, profile: str, values: dict[str, float | None]) -> di
     return saved
 
 
-class CoolingDown(RuntimeError):
-    """Flow asked this profile to slow down; nothing may be submitted yet."""
-
-    def __init__(self, until: float) -> None:
-        self.until = until
-        minutes = max(1, round((until - time.time()) / 60))
-        super().__init__(
-            f"Flow reported unusual activity; this profile is cooling down for ~{minutes} min"
-        )
+#: Refusals in a row double the cooldown, up to this many times the configured one.
+MAX_COOLDOWN_FACTOR = 4
 
 
 class Governor:
@@ -110,9 +112,10 @@ class Governor:
             slot = max(now, next_free)
             following = slot + self.settings.gap_s + random.uniform(0, self.settings.jitter_s)
             db.execute(
-                "INSERT INTO pacing (profile, next_free) VALUES (?, ?) "
-                "ON CONFLICT (profile) DO UPDATE SET next_free = excluded.next_free",
-                (self.profile, following),
+                "INSERT INTO pacing (profile, next_free, last_submit) VALUES (?, ?, ?) "
+                "ON CONFLICT (profile) DO UPDATE SET next_free = excluded.next_free, "
+                "last_submit = excluded.last_submit",
+                (self.profile, following, slot),
             )
         return slot - now
 
@@ -124,24 +127,32 @@ class Governor:
         return delay
 
     def report_unusual_activity(self, now: float | None = None) -> float:
+        """Start a cooldown; each refusal in a row doubles it, up to a limit."""
         now = time.time() if now is None else now
-        until = now + self.settings.cooldown_s
         with self.store.transaction() as db:
+            row = db.execute(
+                "SELECT streak FROM pacing WHERE profile = ?", (self.profile,)
+            ).fetchone()
+            streak = (row["streak"] if row else 0) + 1
+            until = now + self.settings.cooldown_s * min(2 ** (streak - 1), MAX_COOLDOWN_FACTOR)
             db.execute(
-                "INSERT INTO pacing (profile, cooldown_until, refusals) VALUES (?, ?, 1) "
+                "INSERT INTO pacing (profile, cooldown_until, refusals, streak, last_refusal) "
+                "VALUES (?, ?, 1, ?, ?) "
                 "ON CONFLICT (profile) DO UPDATE SET cooldown_until = excluded.cooldown_until, "
-                "refusals = refusals + 1",
-                (self.profile, until),
+                "refusals = refusals + 1, streak = excluded.streak, "
+                "last_refusal = excluded.last_refusal",
+                (self.profile, until, streak, now),
             )
         return until
+
+    def report_accepted(self) -> None:
+        """Flow took a job: the next refusal starts from the normal cooldown again."""
+        with self.store.connect() as db:
+            db.execute("UPDATE pacing SET streak = 0 WHERE profile = ?", (self.profile,))
 
     def status(self) -> dict[str, float]:
         with self.store.connect() as db:
             row = db.execute("SELECT * FROM pacing WHERE profile = ?", (self.profile,)).fetchone()
         if not row:
-            return {"next_free": 0.0, "cooldown_until": 0.0, "refusals": 0}
-        return {
-            "next_free": row["next_free"],
-            "cooldown_until": row["cooldown_until"],
-            "refusals": row["refusals"],
-        }
+            return dict.fromkeys(STATUS_FIELDS, 0.0)
+        return {name: row[name] for name in STATUS_FIELDS}

@@ -409,3 +409,18 @@ async def test_the_producers_live_stream_gives_the_reply_and_the_end_of_the_turn
         await watch.wait(timeout_s=5, need_turn=True, settle_s=0.05)
     assert watch.turn.texts == ["Çay hazır."]
     assert watch.finished_jobs == {"j1"}
+
+
+def test_the_chat_is_busy_between_a_runs_start_and_end() -> None:
+    chat = ChatStream()
+    assert not chat.busy
+    for event, data, busy in (
+        ("snapshot", {"run": {"run_id": "r"}}, True),
+        ("run_ended", {"run_id": "r"}, False),
+        ("run_started", {"run_id": "s"}, True),
+        ("part_finalized", {"run_id": "s"}, True),
+        ("run_ended", {"run_id": "s"}, False),
+        ("snapshot", {"run": None}, False),
+    ):
+        chat.feed("1", f"event: {event}\ndata: {json.dumps(data)}\n\n".encode())
+        assert chat.busy is busy

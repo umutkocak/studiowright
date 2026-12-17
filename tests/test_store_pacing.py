@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -73,7 +74,11 @@ def test_mark_interrupted_only_touches_unfinished_jobs(store: Store) -> None:
     done = store.create_job("image", "default", "p1", {})
     store.update_job(done, status="done")
     other = store.create_job("image", "other", "p1", {})
-    assert store.mark_interrupted("default") == 1
+    song = store.create_job("music-cover", "default", None, {})
+    store.update_job(song, status="running")
+    assert store.mark_interrupted("default", music=False) == 1
+    assert store.job(song)["status"] == "running"  # Flow Music runs beside Flow
+    assert store.mark_interrupted("default", music=True) == 1
     assert store.job(running)["status"] == "interrupted"
     assert store.job(done)["status"] == "done"
     assert store.job(other)["status"] == "queued"
@@ -168,3 +173,37 @@ def test_saved_pace_is_used_and_env_wins(store: Store, monkeypatch: pytest.Monke
     assert PaceSettings.load(store, "p").gap_s == 45
     with pytest.raises(ValueError, match="negative"):
         save_pace(store, "p", {"gap_s": -1})
+
+
+def test_refusals_in_a_row_double_the_cooldown_up_to_a_limit(store: Store) -> None:
+    governor = Governor(store, "p", PaceSettings(gap_s=0, jitter_s=0, cooldown_s=600))
+    assert governor.report_unusual_activity(now=1000) == 1600
+    assert governor.report_unusual_activity(now=2000) == 3200
+    assert governor.report_unusual_activity(now=4000) == 6400
+    assert governor.report_unusual_activity(now=7000) == 9400
+    governor.report_accepted()
+    assert governor.report_unusual_activity(now=20_000) == 20_600
+    status = governor.status()
+    assert (status["refusals"], status["streak"], status["last_refusal"]) == (5, 1, 20_000)
+
+
+def test_the_last_submit_is_remembered(store: Store) -> None:
+    governor = Governor(store, "p", PaceSettings(gap_s=20, jitter_s=0))
+    governor.reserve(now=1000)
+    governor.reserve(now=1005)
+    assert governor.status()["last_submit"] == 1020  # the slot it was given
+
+
+def test_a_database_from_before_v0_4_gets_the_new_columns(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.execute(
+        "CREATE TABLE pacing (profile TEXT PRIMARY KEY, next_free REAL NOT NULL DEFAULT 0, "
+        "cooldown_until REAL NOT NULL DEFAULT 0, refusals INTEGER NOT NULL DEFAULT 0)"
+    )
+    db.execute("INSERT INTO pacing (profile, refusals) VALUES ('p', 7)")
+    db.commit()
+    db.close()
+    for _ in range(2):
+        status = Governor(Store(path), "p").status()
+        assert (status["refusals"], status["streak"]) == (7, 0)

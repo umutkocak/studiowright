@@ -8,14 +8,28 @@ disconnects: Chrome keeps running with its tabs, ready for the next job.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
+from filelock import Timeout as LockTimeout
 from playwright.async_api import Browser, BrowserContext, Page, Playwright
 
 from studiowright import chrome, paths
+
+
+async def acquire(lock: FileLock) -> None:
+    """Wait for a file lock without a worker thread: a cancelled caller would leave one
+    behind that takes the lock later and never gives it back."""
+    while True:
+        try:
+            lock.acquire(timeout=0)
+            return
+        except LockTimeout:
+            await asyncio.sleep(0.1)
 
 
 @dataclass
@@ -102,6 +116,12 @@ class ChromeSession:
         finally:
             await browser_cdp.detach()
 
+    async def close_chrome(self) -> None:
+        """Close Chrome itself; the next job starts a fresh one."""
+        with contextlib.suppress(Exception):  # the connection drops as Chrome closes
+            cdp = await self.browser.new_browser_cdp_session()
+            await cdp.send("Browser.close")
+
     async def detach(self) -> None:
         """Disconnect Playwright. Chrome and its tabs stay open."""
         await self.browser.close()
@@ -162,12 +182,19 @@ class DownloadCatcher:
     """Catch the next download Chrome starts and save it into ``folder``.
 
     Chrome was not launched by Playwright, so Playwright's download events do not fire.
-    Chrome's own download events are used instead, only while this catcher is active.
+    Chrome's own download events are used instead, only while this catcher is active. The
+    download folder is one setting for the whole browser, so catchers of other tabs wait
+    their turn, and a download started by another tab is left alone.
     """
 
-    def __init__(self, session: ChromeSession, folder: Path) -> None:
+    def __init__(self, session: ChromeSession, folder: Path, page: Page) -> None:
         self.session = session
+        self.page = page
         self.folder = folder.resolve()  # Chrome cancels downloads into a relative folder
+        self.lock = FileLock(
+            str(paths.locks_dir() / f"chrome-{session.port}-download.lock"), thread_local=False
+        )
+        self.frame_id: str | None = None
         self.names: dict[str, str] = {}
         loop = asyncio.get_running_loop()
         self.begun: asyncio.Future[str] = loop.create_future()
@@ -176,20 +203,41 @@ class DownloadCatcher:
 
     async def __aenter__(self) -> DownloadCatcher:
         self.folder.mkdir(parents=True, exist_ok=True)
-        self._cdp = await self.session.browser.new_browser_cdp_session()
-        self._cdp.on("Browser.downloadWillBegin", self._on_begin)
-        self._cdp.on("Browser.downloadProgress", self._on_progress)
-        await self._cdp.send(
-            "Browser.setDownloadBehavior",
-            {"behavior": "allowAndName", "downloadPath": str(self.folder), "eventsEnabled": True},
-        )
+        paths.locks_dir().mkdir(parents=True, exist_ok=True)
+        await acquire(self.lock)
+        try:
+            tab = await self.session.context.new_cdp_session(self.page)
+            tree = await tab.send("Page.getFrameTree")
+            self.frame_id = tree["frameTree"]["frame"]["id"]
+            await tab.detach()
+            self._cdp = await self.session.browser.new_browser_cdp_session()
+            self._cdp.on("Browser.downloadWillBegin", self._on_begin)
+            self._cdp.on("Browser.downloadProgress", self._on_progress)
+            await self._cdp.send(
+                "Browser.setDownloadBehavior",
+                {
+                    "behavior": "allowAndName",
+                    "downloadPath": str(self.folder),
+                    "eventsEnabled": True,
+                },
+            )
+        except BaseException:
+            await self.__aexit__()
+            raise
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        await self._cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
-        await self._cdp.detach()
+        try:
+            if self._cdp is not None:
+                with contextlib.suppress(Exception):
+                    await self._cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+                    await self._cdp.detach()
+        finally:
+            self.lock.release()
 
     def _on_begin(self, event: dict[str, Any]) -> None:
+        if event.get("frameId") not in (None, self.frame_id):
+            return
         self.names[event["guid"]] = event.get("suggestedFilename") or event["guid"]
         if not self.begun.done():
             self.begun.set_result(event["guid"])
@@ -227,6 +275,7 @@ async def capture_download(
     session: ChromeSession,
     trigger: Callable[[], Awaitable[None]],
     folder: Path,
+    page: Page,
     timeout_s: float = 900,
     start_timeout_s: float | None = None,
 ) -> Path:
@@ -235,7 +284,7 @@ async def capture_download(
     ``start_timeout_s`` bounds the wait for the download to begin, so a click that starts
     nothing fails quickly instead of after ``timeout_s``.
     """
-    async with DownloadCatcher(session, folder) as catcher:
+    async with DownloadCatcher(session, folder, page) as catcher:
         await trigger()
         if start_timeout_s is not None and not await catcher.started(start_timeout_s):
             raise TimeoutError(f"no download began within {start_timeout_s:.0f} s")
@@ -245,9 +294,11 @@ async def capture_download(
 async def attach(playwright: Playwright, profile: str = paths.DEFAULT_PROFILE) -> ChromeSession:
     """Start (or reuse) Chrome on ``profile`` and connect to it."""
     port = chrome.debug_port(profile)
-    await asyncio.to_thread(chrome.ensure_running, paths.profile_dir(profile), port)
+    version = await asyncio.to_thread(chrome.ensure_running, paths.profile_dir(profile), port)
+    # The WebSocket address straight away: looking it up over http would honour HTTP_PROXY.
+    path = version["webSocketDebuggerUrl"].split(f":{port}", 1)[-1]
     browser = await playwright.chromium.connect_over_cdp(
-        f"http://127.0.0.1:{port}", no_defaults=True
+        f"ws://127.0.0.1:{port}{path}", no_defaults=True
     )
     context = browser.contexts[0] if browser.contexts else await browser.new_context()
     return ChromeSession(browser=browser, context=context, port=port)

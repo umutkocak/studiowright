@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from typing import Any
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from studiowright import mcp_server
-from studiowright.flow.page import FlowError
+from studiowright.errors import GenerationRefused
 
 
 async def test_options_tell_active_from_inactive_models() -> None:
@@ -29,7 +31,8 @@ async def test_a_withdrawn_models_reason_reaches_the_caller() -> None:
 @pytest.mark.parametrize(
     ("error", "message"),
     [
-        (FlowError("Flow refused: policy\nscreenshot: a.png"), "Flow refused: policy\nscreenshot"),
+        (GenerationRefused("Flow refused: policy"), 'Flow refused: policy\n{"error": "Gen'),
+        (GenerationRefused("x"), '"charged": "no", "next_step": "fix_input"'),
         (KeyError("clip"), "KeyError: 'clip'"),
     ],
 )
@@ -52,7 +55,20 @@ async def test_failures_keep_their_reason(
 
 async def test_every_tool_keeps_its_parameters() -> None:
     tools = {t.name: t for t in await mcp_server.server.list_tools()}
-    assert len(tools) == 20
+    assert len(tools) == 22
     image = tools["flow_generate_image"]
     schema = getattr(image, "input_schema", None) or image.inputSchema
     assert {"prompt", "model", "aspect", "resolution", "thinking"} <= set(schema["properties"])
+
+
+def test_no_spend_leaves_out_every_tool_that_costs_credits() -> None:
+    code = (
+        "import asyncio; from studiowright import mcp_server as m; "
+        "m.server.run = lambda *_: None; m.run(no_spend=True); "
+        "print(*sorted(t.name for t in asyncio.run(m.server.list_tools())))"
+    )
+    names = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    ).stdout.split()
+    assert not set(names) & set(mcp_server.SPENDING)
+    assert {"flow_generate_image", "flow_download", "music_stems"} <= set(names)

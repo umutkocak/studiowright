@@ -20,25 +20,28 @@ from pathlib import Path
 from typing import Any
 
 from filelock import FileLock
+from filelock import Timeout as LockTimeout
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Playwright, async_playwright
 
-from studiowright import paths
-from studiowright.browser import ChromeSession, attach, place_window
-from studiowright.doctor import OK, WARN, Doctor, check_project_page
-from studiowright.flow import batchexecute as be
-from studiowright.flow import replies, rpc
-from studiowright.flow.options import ImageOptions, OptionError, VideoMode, VideoOptions
-from studiowright.flow.page import (
-    FLOW_ROOT,
+from studiowright import __version__, paths
+from studiowright.browser import ChromeSession, acquire, attach, place_window
+from studiowright.doctor import OK, WARN, Doctor, check_project_page, newer_release
+from studiowright.errors import (
+    CoolingDown,
     FlowError,
-    FlowPage,
+    NotDelivered,
+    OverBudget,
     PartialUpload,
     UnusualActivity,
     UpscaleRefused,
-    suffix_for,
 )
+from studiowright.flow import batchexecute as be
+from studiowright.flow import replies, rpc
+from studiowright.flow.options import ImageOptions, OptionError, VideoMode, VideoOptions
+from studiowright.flow.page import FLOW_ROOT, FlowPage
 from studiowright.flow.replies import is_uuid
+from studiowright.housekeeping import sweep_daily
 from studiowright.images import stage_for_upload
 from studiowright.music.options import (
     AudioFormat,
@@ -56,7 +59,7 @@ from studiowright.music.page import LIBRARY_URL as MUSIC_LIBRARY
 from studiowright.music.page import ROOT as MUSIC_ROOT
 from studiowright.music.page import SESSION_URL as MUSIC_SESSION
 from studiowright.music.wire import Clip
-from studiowright.pacing import CoolingDown, Governor, PaceSettings
+from studiowright.pacing import Governor, PaceSettings
 from studiowright.store import Store
 
 log = logging.getLogger("studiowright.studio")
@@ -71,6 +74,8 @@ class ImageRequest:
     out_dir: Path | None = None
     #: Flow's download size token (e.g. ``2K`` or ``1080p``); None keeps the original.
     size: str | None = None
+    #: False leaves the files in Flow; the result then has media ids but no files.
+    download: bool = True
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,8 @@ class VideoRequest:
     max_credits: int | None = None
     #: Set everything up and report Flow's price, but do not submit.
     dry_run: bool = False
+    #: False leaves the clip in Flow; the result then has media ids but no files.
+    download: bool = True
 
 
 def _unique(path: Path) -> Path:
@@ -130,6 +137,7 @@ class Studio:
             str(paths.locks_dir() / f"{profile}-music.lock"), thread_local=False
         )
         self.music_governor = Governor(self.store, f"{profile}:music")
+        self._music_sent = False
         # Downloads submit nothing, so they run in a tab of their own beside generations.
         self._download_lock = FileLock(
             str(paths.locks_dir() / f"{profile}-download.lock"), thread_local=False
@@ -158,9 +166,31 @@ class Studio:
         return self._session
 
     async def _locked(self) -> None:
-        await asyncio.to_thread(self._lock.acquire)
-        # Only one job runs per profile, so any job still marked running died mid-way.
-        self.store.mark_interrupted(self.profile)
+        await acquire(self._lock)
+        # Only one Flow job runs per profile, so any still marked running died mid-way.
+        self.store.mark_interrupted(self.profile, music=False)
+
+    async def _open_flow(self, project_id: str) -> FlowPage:
+        """The project page for a job, loaded again first when it has gone stale."""
+        flow = await FlowPage.open(self.session, project_id)
+        pace = self.governor.status()
+        await flow.freshen(pace["last_submit"], pace["last_refusal"])
+        return flow
+
+    async def _rest_chrome(self) -> None:
+        """After a refusal, close Chrome unless music or downloads are using it, so the job
+        after the cooldown starts in a fresh one."""
+        if self._music_lock.is_locked or self._download_lock.is_locked:
+            return
+        for lock in (self._music_lock, self._download_lock):
+            try:
+                lock.acquire(timeout=0)
+            except LockTimeout:
+                return
+            finally:
+                lock.release()
+        log.info("closing Chrome for the cooldown; the next job starts it again")
+        await self.session.close_chrome()
 
     # --- projects ---------------------------------------------------------------------
     def default_project(self) -> str | None:
@@ -218,20 +248,24 @@ class Studio:
             if not known:
                 pending.append((index, path, digest))
         if pending:
-            paths.staging_dir().mkdir(parents=True, exist_ok=True)
+            # A folder per profile: the copies go after the upload, and another profile may
+            # be uploading the same file.
+            staging = paths.staging_dir() / self.profile
+            staging.mkdir(parents=True, exist_ok=True)
             # Large photos are scaled down first: Flow does not finish very large uploads.
             staged = []
             for entry in pending:
                 _index, path, digest = entry
-                staged.append(
-                    (stage_for_upload(path, paths.staging_dir() / f"sw-{digest[:10]}"), entry)
-                )
+                staged.append((stage_for_upload(path, staging / f"sw-{digest[:10]}"), entry))
             try:
                 results = await flow.upload([copy for copy, _ in staged])
             except PartialUpload as exc:
                 # Remember what did arrive, so a retry does not upload it a second time.
                 self._record_uploads(flow, staged, exc.results, resolved)
                 raise
+            finally:
+                for copy, _ in staged:
+                    copy.unlink(missing_ok=True)
             self._record_uploads(flow, staged, results, resolved)
             # No reload: new uploads appear on the grid at once with their final id, while a
             # freshly loaded grid can lag one upload behind.
@@ -301,7 +335,7 @@ class Studio:
         Runs in a tab of its own under its own lock, so a slow upscale does not hold up
         generations; nothing is submitted for a plain download.
         """
-        await asyncio.to_thread(self._download_lock.acquire)
+        await acquire(self._download_lock)
         try:
             project_id = await self._project(project)
             flow = await FlowPage.open(self.session, project_id, role="download")
@@ -350,8 +384,9 @@ class Studio:
                                 else "Flow gave no URL for it"
                             )
                             raise FlowError(f"no downloadable file for {media_id}: {why}")
-                        default = ".mp4" if "video" in found else ".jpg"
-                        target = await flow.download(url, out / f"{media_id}{default}")
+                        target = await flow.download(
+                            url, out / f"{media_id}.bin", record.size_bytes if record else None
+                        )
                     files.append(str(target))
                 except FlowError as exc:
                     # One medium's problem must not cost the others in a bulk download.
@@ -365,12 +400,53 @@ class Studio:
         finally:
             self._download_lock.release()
 
+    async def recover(
+        self, job_id: str, out_dir: Path | None = None, size: str | None = None
+    ) -> dict[str, Any]:
+        """Fetch what a failed or interrupted Flow job made, without generating again."""
+        row = self.store.job(job_id)
+        if row is None or row["profile"] != self.profile:
+            raise ValueError(f"profile {self.profile!r} has no job {job_id!r}")
+        if row["kind"] not in ("image", "video"):
+            raise ValueError(f"{row['kind']} jobs are not recovered; see `sw music list`")
+        result = json.loads(row["result"] or "{}")
+        files = [f for f in result.get("files", []) if Path(f).is_file()]
+        if row["status"] == "done" and files:
+            return {**result, "job_id": job_id, "files": files}
+        media_ids = result.get("media_ids", [])
+        if not media_ids:
+            raise ValueError(
+                f"Flow had not accepted job {job_id}, so it made nothing and cost nothing; "
+                "run it again"
+            )
+        found = await self.download(media_ids, row["project_id"], out_dir, size)
+        result.update(job_id=job_id, project_id=row["project_id"], files=found["files"])
+        if found["errors"]:
+            result["notes"] = [f"{k}: {v}" for k, v in found["errors"].items()]
+        else:
+            result["stage"] = "delivered"
+            self.store.update_job(job_id, status="done", error=None, result=result)
+        return result
+
+    async def offered_models(self, project: str | None = None) -> dict[str, dict[str, str]]:
+        """The models Flow's menus offer this account now, each with Flow's note beside it."""
+        await self._locked()
+        try:
+            flow = await self._open_flow(await self._project(project))
+            await flow.reset()
+            return {
+                "image": await flow.offered_models(image=True),
+                "video": await flow.offered_models(image=False),
+            }
+        finally:
+            self._lock.release()
+
     async def media(self, project: str | None = None, limit: int = 50) -> dict[str, Any]:
         """A project's media, newest first: id, kind, title and grid position.
 
         Runs in the download tab under the download lock, beside generations.
         """
-        await asyncio.to_thread(self._download_lock.acquire)
+        await acquire(self._download_lock)
         try:
             project_id = await self._project(project)
             flow = await FlowPage.open(self.session, project_id, role="download")
@@ -399,7 +475,7 @@ class Studio:
         ``names`` maps media ids (or unique prefixes) to titles. Runs in the download tab under
         the download lock, beside generations; one medium's failure does not stop the others.
         """
-        await asyncio.to_thread(self._download_lock.acquire)
+        await acquire(self._download_lock)
         try:
             project_id = await self._project(project)
             flow = await FlowPage.open(self.session, project_id, role="download")
@@ -427,6 +503,16 @@ class Studio:
         for a running generation to finish.
         """
         doctor = Doctor()
+        newer = await asyncio.to_thread(newer_release)
+        if newer:
+            doctor.add(
+                "version",
+                WARN,
+                f"{__version__}; {newer} is out: uv tool install --force "
+                "git+https://github.com/umutkocak/studiowright",
+            )
+        else:
+            doctor.add("version", OK, __version__)
         project_id = project or self.default_project()
         await self._locked()
         try:
@@ -465,8 +551,21 @@ class Studio:
             "screenshots": doctor.screenshots,
         }
 
-    async def _fail(self, job_id: str, exc: BaseException, site: str) -> None:
-        """Record a failed job with a screenshot of the page it failed on."""
+    async def _fail(
+        self, job_id: str, exc: BaseException, site: str, *, submitted: bool, free: bool = False
+    ) -> None:
+        """Record a failed job with a screenshot of the page it failed on, and say whether
+        it can have cost anything."""
+        if isinstance(exc, FlowError | PlaywrightError):
+            if getattr(exc, "charged", None) is None or free:
+                exc.charged = "maybe" if submitted and not free else "no"  # type: ignore[union-attr]
+            exc.job_id = job_id  # type: ignore[union-attr]
+        if isinstance(exc, FlowError) and not exc.media_ids:
+            job = self.store.job(job_id)
+            known = json.loads(job["result"]) if job and job["result"] else {}
+            exc.media_ids = known.get("media_ids", [])
+            if exc.media_ids and exc.next_step == "retry":
+                exc.next_step = "recover"
         shot = None
         try:
             page = self.session.find_page(site)
@@ -482,6 +581,8 @@ class Studio:
             if isinstance(exc, FlowError | PlaywrightError):
                 exc.args = (f"{exc.args[0] if exc.args else exc} (screenshot: {shot})",)
         self.store.update_job(job_id, status="failed", error=detail, finished=time.time())
+        if isinstance(exc, UnusualActivity):
+            await self._rest_chrome()
 
     # --- generation -------------------------------------------------------------------
     @staticmethod
@@ -550,56 +651,73 @@ class Studio:
     async def _download_all(
         self,
         flow: FlowPage,
-        items: list[tuple[str, str, str | None]],
+        items: Sequence[Any],
         out: Path,
         stem: str,
-        default_suffix: str,
-        size: str | None = None,
-        notes: list[str] | None = None,
+        kind: str,
+        size: str | None,
+        notes: list[str],
     ) -> list[str]:
+        """Save a job's media. What Flow made is paid for, so one file that does not arrive
+        is a note, not a failure, as long as another did."""
         files = []
-        upscaled = False
-        for number, (media_id, url, workflow_id) in enumerate(items, start=1):
+        moved = False
+        missing: list[str] = []
+        problem = ""
+        for number, item in enumerate(items, start=1):
             saved = None
             if size:
+                moved = True
                 try:
-                    saved = await self._upscaled(flow, workflow_id or media_id, size, out)
-                    upscaled = True
-                except UpscaleRefused as exc:
-                    # The generation itself succeeded; keep it at its own size.
-                    if notes is not None:
-                        notes.append(f"{exc}; saved at the original size instead")
-            if saved is not None:
-                target = _unique(out / f"{stem}-{number}-{size}{saved.suffix or default_suffix}")
-                saved.rename(target)
-            else:
-                target = out / f"{stem}-{number}{default_suffix}"
-                await flow.download(url, target)
-                real_suffix = suffix_for(target.read_bytes()[:12], default_suffix)
-                if real_suffix != default_suffix:
-                    target = target.rename(target.with_suffix(real_suffix))
+                    saved = await self._upscaled(flow, item.workflow_id or item.media_id, size, out)
+                except (FlowError, PlaywrightError) as exc:
+                    reason = str(exc).splitlines()[0]
+                    notes.append(f"{reason}; saved at the original size instead")
+            try:
+                if saved is not None:
+                    target = _unique(out / f"{stem}-{number}-{size}{saved.suffix}")
+                    saved.rename(target)
+                else:
+                    target = await flow.download(
+                        item.url,
+                        out / f"{stem}-{number}.bin",
+                        None if item.reencoded else item.size_bytes,
+                    )
+            except (FlowError, PlaywrightError, OSError) as exc:
+                problem = str(exc).splitlines()[0]
+                log.warning("%s was made but not saved: %s", item.media_id, problem)
+                missing.append(item.media_id)
+                continue
             files.append(str(target))
             # The content hash lets a copy of this file (say, a chosen frame) be passed back
             # as a reference without uploading it again.
             self.store.add_asset(
                 flow.project_id,
-                media_id,
-                "video" if default_suffix == ".mp4" else "image",
+                item.media_id,
+                kind,
                 target.name,
                 file_sha256(target),
                 "generated",
             )
-        if upscaled:
+        if moved:
             await flow.page.goto(flow.url, wait_until="domcontentloaded")
+        if missing and not files:
+            lost = NotDelivered(f"Flow made the {kind}, but it could not be saved: {problem}")
+            lost.media_ids = missing
+            raise lost
+        if missing:
+            notes.append(f"not saved ({problem}); get it with: sw download {' '.join(missing)}")
         return files
 
     async def _submit_guarded(self, call: Any) -> Any:
         await self.governor.wait_turn()
         try:
-            return await call()
-        except UnusualActivity:
-            self.governor.report_unusual_activity()
+            result = await call()
+        except UnusualActivity as exc:
+            exc.retry_after_s = self.governor.report_unusual_activity() - time.time()
             raise
+        self.governor.report_accepted()
+        return result
 
     async def image(self, request: ImageRequest) -> dict[str, Any]:
         await self._locked()
@@ -625,13 +743,15 @@ class Studio:
         )
         started = time.time()
         self.store.update_job(job_id, status="running", started=started)
+        flow: FlowPage | None = None
         try:
-            flow = await FlowPage.open(self.session, project_id)
+            flow = await self._open_flow(project_id)
             media_ids = await self._media_ids(flow, request.refs)
             await flow.reset()
             await flow.apply_image_options(request.options)
             for media_id in media_ids:
                 await flow.attach_reference(media_id)
+            await flow.check_attached(len(media_ids))
             results = await self._submit_guarded(
                 lambda: flow.generate_images(
                     request.prompt,
@@ -648,21 +768,16 @@ class Studio:
             size = request.size
             if size and all(already_at(size, r.width, r.height) for r in results):
                 size = None  # e.g. Nano Banana 3 makes 2K by itself; there is nothing to upscale
-            files = await self._download_all(
-                flow,
-                [(r.media_id, r.url, r.workflow_id) for r in results],
-                self._out_dir(request.out_dir),
-                stem,
-                ".jpg",
-                size,
-                notes,
-            )
+            files = []
+            if request.download:
+                out = self._out_dir(request.out_dir)
+                files = await self._download_all(flow, results, out, stem, "image", size, notes)
             result = {
                 "job_id": job_id,
                 "project_id": project_id,
                 "files": files,
                 "media_ids": [r.media_id for r in results],
-                "stage": "delivered",
+                "stage": "delivered" if files else "generated",
                 "sizes": [[r.width, r.height] for r in results],
                 "seconds": round(time.time() - started, 1),
             }
@@ -671,10 +786,12 @@ class Studio:
             self.store.update_job(job_id, status="done", result=result, finished=time.time())
             return result
         except BaseException as exc:
-            await self._fail(job_id, exc, FLOW_ROOT)
+            # Images cost no credits, whatever happened.
+            await self._fail(job_id, exc, FLOW_ROOT, submitted=False, free=True)
             raise
         finally:
             self._lock.release()
+            sweep_daily(self.store)
 
     async def video(self, request: VideoRequest) -> dict[str, Any]:
         await self._locked()
@@ -704,8 +821,9 @@ class Studio:
         )
         started = time.time()
         self.store.update_job(job_id, status="running", started=started)
+        flow: FlowPage | None = None
         try:
-            flow = await FlowPage.open(self.session, project_id)
+            flow = await self._open_flow(project_id)
             # The price does not depend on the frames or references, so a dry run reads it
             # without uploading any of them into the project.
             frame_ids: list[str] = []
@@ -729,13 +847,13 @@ class Studio:
                 self.store.update_job(job_id, status="dry-run", result=result, finished=time.time())
                 await flow.reset()
                 return result
-            if (
-                request.max_credits is not None
-                and credits is not None
-                and credits > request.max_credits
+            if request.max_credits is not None and (
+                credits is None or credits > request.max_credits
             ):
-                raise FlowError(
-                    f"Flow prices this clip at {credits} credits, above the limit of "
+                price = "could not be read" if credits is None else f"is {credits} credits"
+                await flow.reset()
+                raise OverBudget(
+                    f"Flow's price for this clip {price} and the limit is "
                     f"{request.max_credits}; nothing was submitted"
                 )
             if options.mode is VideoMode.FRAMES and request.end:
@@ -743,6 +861,7 @@ class Studio:
             if options.mode is VideoMode.INGREDIENTS:
                 for media_id in ref_ids:
                     await flow.attach_reference(media_id)
+            await flow.check_attached(len(frame_ids) + len(ref_ids))
             clips = await self._submit_guarded(
                 lambda: flow.generate_video(
                     request.prompt, on_ids=lambda ids: self._progress(job_id, "submitted", ids)
@@ -752,21 +871,18 @@ class Studio:
             stem = time.strftime("%Y%m%d-%H%M%S") + f"-video-{job_id[:6]}"
             notes: list[str] = []
             self._note_shortfall(notes, clips, options.count)
-            files = await self._download_all(
-                flow,
-                [(c.media_id, c.url, c.workflow_id) for c in clips],
-                self._out_dir(request.out_dir),
-                stem,
-                ".mp4",
-                request.size,
-                notes,
-            )
+            files = []
+            if request.download:
+                out = self._out_dir(request.out_dir)
+                files = await self._download_all(
+                    flow, clips, out, stem, "video", request.size, notes
+                )
             result = {
                 "job_id": job_id,
                 "project_id": project_id,
                 "files": files,
                 "media_ids": [c.media_id for c in clips],
-                "stage": "delivered",
+                "stage": "delivered" if files else "generated",
                 "credits": credits,
                 "credits_left": flow.credits_left,
                 "seconds": round(time.time() - started, 1),
@@ -781,12 +897,17 @@ class Studio:
             self.store.update_job(job_id, status="done", result=result, finished=time.time())
             return result
         except BaseException as exc:
-            await self._fail(job_id, exc, FLOW_ROOT)
+            await self._fail(job_id, exc, FLOW_ROOT, submitted=bool(flow and flow.submitted))
             raise
         finally:
             self._lock.release()
 
     # --- Flow Music -------------------------------------------------------------------
+    async def _music_turn(self) -> None:
+        """Wait for a slot to submit; from here on the job may cost credits."""
+        await self.music_governor.wait_turn()
+        self._music_sent = True
+
     async def _music_job(
         self,
         kind: str,
@@ -794,10 +915,12 @@ class Studio:
         work: Callable[[str], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
         """Run one Flow Music job under the music lock, recorded in the job store."""
-        await asyncio.to_thread(self._music_lock.acquire)
+        await acquire(self._music_lock)
+        self.store.mark_interrupted(self.profile, music=True)
         job_id = self.store.create_job(
             kind, self.profile, None, {k: v for k, v in params.items() if v is not None}
         )
+        self._music_sent = False
         started = time.time()
         self.store.update_job(job_id, status="running", started=started)
         try:
@@ -806,10 +929,11 @@ class Studio:
             self.store.update_job(job_id, status="done", result=result, finished=time.time())
             return result
         except BaseException as exc:
-            await self._fail(job_id, exc, MUSIC_ROOT)
+            await self._fail(job_id, exc, MUSIC_ROOT, submitted=self._music_sent)
             raise
         finally:
             self._music_lock.release()
+            sweep_daily(self.store)
 
     async def _save_songs(
         self,
@@ -873,7 +997,7 @@ class Studio:
                 # Nothing is sent before Generate, so a fresh page can be filled again.
                 music = await MusicPage.open(self.session)
                 await music.compose(request)
-            await self.music_governor.wait_turn()
+            await self._music_turn()
             submitted = time.time()
             try:
                 clips = (await music.generate(kinds=SONG_KINDS)).ready_clips()
@@ -922,7 +1046,7 @@ class Studio:
                 # As above: nothing is sent before Generate.
                 await music.compose_edit(request, clip_id)
             region = await music.region_label()
-            await self.music_governor.wait_turn()
+            await self._music_turn()
             watch = await music.generate(known={clip_id}, kinds=EDIT_KINDS)
             songs = await self._save_songs(
                 music, watch.ready_clips(), request.audio_format, request.out_dir, job_id
@@ -955,7 +1079,7 @@ class Studio:
         async def work(job_id: str) -> dict[str, Any]:
             music = await MusicPage.open(self.session, MUSIC_LIBRARY)
             clip_id = await self._song(music, song)
-            await self.music_governor.wait_turn()
+            await self._music_turn()
             watch = await music.variation(clip_id)
             songs = await self._save_songs(
                 music, watch.ready_clips(), audio_format, out_dir, job_id
@@ -980,7 +1104,7 @@ class Studio:
         async def work(job_id: str) -> dict[str, Any]:
             music = await MusicPage.open(self.session, MUSIC_LIBRARY)
             clip_id = await self._song(music, song)
-            await self.music_governor.wait_turn()
+            await self._music_turn()
             watch = await music.trim(clip_id, format_time(start_s), format_time(end_s))
             songs = await self._save_songs(
                 music, watch.ready_clips(), audio_format, out_dir, job_id
@@ -998,7 +1122,7 @@ class Studio:
         async def work(job_id: str) -> dict[str, Any]:
             music = await MusicPage.open(self.session, MUSIC_LIBRARY)
             clip_id = await self._song(music, song)
-            await self.music_governor.wait_turn()
+            await self._music_turn()
             watch = await music.stems(clip_id)
             clips = sorted(watch.ready_clips(), key=stem_name)
             names = [stem_name(c) for c in clips]
@@ -1020,7 +1144,7 @@ class Studio:
         async def work(job_id: str) -> dict[str, Any]:
             music = await MusicPage.open(self.session, MUSIC_LIBRARY)
             clip_id = await self._song(music, song)
-            await self.music_governor.wait_turn()
+            await self._music_turn()
             folder = paths.staging_dir() / f"music-{job_id}"
             saved = await music.video(clip_id, template, folder)
             name = f"{time.strftime('%Y%m%d-%H%M%S')}-music-video-{job_id[:6]}.mp4"
@@ -1086,7 +1210,7 @@ class Studio:
 
         async def work(job_id: str) -> dict[str, Any]:
             music = await MusicPage.open(self.session)
-            await self.music_governor.wait_turn()
+            await self._music_turn()
             song = await music.upload_audio(path, confirm_rights=True)
             return {"song": song, "url": f"{MUSIC_ROOT}/song/{song}"}
 
@@ -1105,7 +1229,7 @@ class Studio:
                 )
             for image in request.images:
                 await music.attach_image(image, confirm_rights=request.confirm_rights)
-            await self.music_governor.wait_turn()
+            await self._music_turn()
             watch = await music.chat(request.message, timeout_s=request.timeout_s)
             songs = await self._save_songs(
                 music, watch.ready_clips(), request.audio_format, request.out_dir, job_id

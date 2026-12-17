@@ -17,6 +17,7 @@ import click
 from playwright.async_api import Error as PlaywrightError
 
 from studiowright import __version__, chrome, paths
+from studiowright.errors import FlowError, describe
 from studiowright.flow.options import (
     COUNTS,
     IMAGE_RESOLUTIONS,
@@ -30,9 +31,8 @@ from studiowright.flow.options import (
     VideoMode,
     VideoModel,
     VideoOptions,
+    model_table,
 )
-from studiowright.flow.page import FlowError
-from studiowright.flow.rpc import NotSignedIn
 from studiowright.music.options import (
     AudioFormat,
     ChatRequest,
@@ -41,8 +41,7 @@ from studiowright.music.options import (
     MusicRequest,
     VideoTemplate,
 )
-from studiowright.pacing import CoolingDown
-from studiowright.store import Store
+from studiowright.store import Store, job_record
 from studiowright.studio import ImageRequest, Studio, VideoRequest
 
 IMAGE_MODELS = [m.value for m in ImageModel]
@@ -59,18 +58,36 @@ def _run(make: Callable[[Studio], Awaitable[Any]], profile: str) -> Any:
         return asyncio.run(main())
     except (
         FlowError,
-        NotSignedIn,
-        CoolingDown,
         OptionError,
         FileNotFoundError,
         ValueError,
+        chrome.ChromeError,
+        PlaywrightError,
     ) as exc:
-        raise click.ClickException(str(exc)) from exc
-    except chrome.ChromeError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except PlaywrightError as exc:
-        first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
-        raise click.ClickException(f"browser step failed: {first_line}") from exc
+        details = describe(exc)
+        if isinstance(exc, PlaywrightError):
+            details["message"] = f"browser step failed: {details['message']}"
+        context = click.get_current_context(silent=True)
+        if context is not None and context.params.get("as_json"):
+            click.echo(json.dumps({"ok": False, **details}, ensure_ascii=False, indent=1))
+        click.echo(f"Error: {details['message']}", err=True)
+        if details["next_step"] != "fix_input" or isinstance(exc, FlowError):
+            click.echo(f"credits spent: {details['charged']}; {_advice(details)}", err=True)
+        raise SystemExit(details["exit_code"]) from exc
+
+
+def _advice(details: dict[str, Any]) -> str:
+    """What to do next, in words."""
+    wait = details.get("retry_after_s")
+    return {
+        "retry": "you can run it again",
+        "wait": f"wait {max(1, round(wait / 60))} min" if wait else "wait and try later",
+        "recover": f"fetch it with: sw recover {details.get('job_id', '<job id>')}",
+        "fix_input": "change the request",
+        "other_model": "use another model or try tomorrow",
+        "sign_in": "sign in again",
+        "report": "run `sw doctor` to see what moved",
+    }[details["next_step"]]
 
 
 def _emit(result: dict[str, Any], as_json: bool) -> None:
@@ -79,6 +96,9 @@ def _emit(result: dict[str, Any], as_json: bool) -> None:
         return
     for path in result.get("files", []):
         click.echo(path)
+    if not result.get("files") and result.get("media_ids"):
+        for media_id in result["media_ids"]:
+            click.echo(media_id)
     for note in result.get("notes", []):
         click.echo(f"note: {note}", err=True)
     seconds = result.get("seconds")
@@ -347,6 +367,9 @@ def upload(obj: dict[str, str], files: tuple[str, ...], project: str | None, as_
     "--size",
     help="Download size as Flow labels it, e.g. 2K (image) or 1080p (video); default original.",
 )
+@click.option(
+    "--no-download", is_flag=True, help="Leave the result in Flow; `sw download` gets it later."
+)
 @click.option("--json", "as_json", is_flag=True, help="Print JSON.")
 @click.pass_obj
 def image(
@@ -361,6 +384,7 @@ def image(
     project: str | None,
     out: Path | None,
     size: str | None,
+    no_download: bool,
     as_json: bool,
 ) -> None:
     """Generate images from PROMPT."""
@@ -368,7 +392,7 @@ def image(
         options = ImageOptions.build(model, aspect, int(count), resolution, thinking)
     except OptionError as exc:
         raise click.BadParameter(str(exc)) from exc
-    request = ImageRequest(prompt, options, refs, project, out, size)
+    request = ImageRequest(prompt, options, refs, project, out, size, download=not no_download)
     _emit(_run(lambda studio: studio.image(request), obj["profile"]), as_json)
 
 
@@ -417,6 +441,9 @@ def image(
     "--size",
     help="Download size as Flow labels it, e.g. 2K (image) or 1080p (video); default original.",
 )
+@click.option(
+    "--no-download", is_flag=True, help="Leave the result in Flow; `sw download` gets it later."
+)
 @click.option("--max-credits", type=int, help="Do not submit if Flow's stated price is higher.")
 @click.option("--dry-run", is_flag=True, help="Show Flow's credit price; submit nothing.")
 @click.option("--json", "as_json", is_flag=True, help="Print JSON.")
@@ -436,6 +463,7 @@ def video(
     project: str | None,
     out: Path | None,
     size: str | None,
+    no_download: bool,
     max_credits: int | None,
     dry_run: bool,
     as_json: bool,
@@ -452,7 +480,17 @@ def video(
     except OptionError as exc:
         raise click.BadParameter(str(exc)) from exc
     request = VideoRequest(
-        prompt, options, start, end, refs, project, out, size, max_credits, dry_run
+        prompt,
+        options,
+        start,
+        end,
+        refs,
+        project,
+        out,
+        size,
+        max_credits,
+        dry_run,
+        download=not no_download,
     )
     result = _run(lambda studio: studio.video(request), obj["profile"])
     if dry_run and not as_json:
@@ -491,13 +529,28 @@ def download(
 
 
 @main.command()
+@click.argument("job_id")
+@click.option("--out", type=click.Path(file_okay=False, path_type=Path), help="Output folder.")
+@click.option("--size", help="Download size as Flow labels it; default original.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON.")
+@click.pass_obj
+def recover(
+    obj: dict[str, str], job_id: str, out: Path | None, size: str | None, as_json: bool
+) -> None:
+    """Fetch what a failed or interrupted image or video job made. Generates nothing."""
+    _emit(_run(lambda studio: studio.recover(job_id, out, size), obj["profile"]), as_json)
+
+
+@main.command()
 @click.argument("batch_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--keep-going", is_flag=True, help="Continue after a failed job.")
+@click.option("--no-wait", is_flag=True, help="Fail jobs during a cooldown instead of waiting.")
 @click.pass_obj
-def run(obj: dict[str, str], batch_file: Path, keep_going: bool) -> None:
-    """Run a batch of image/video jobs (JSON Lines or a JSON list), resumably.
+def run(obj: dict[str, str], batch_file: Path, keep_going: bool, no_wait: bool) -> None:
+    """Run a batch of image, video and music jobs (JSON Lines or a JSON list), resumably.
 
-    Results are appended to BATCH_FILE.results.jsonl; running again skips finished jobs.
+    Results are appended to BATCH_FILE.results.jsonl; running again skips finished jobs. When
+    Flow asks for a break, the batch waits for the cooldown to end and goes on.
     A job's start/end/refs may name an earlier job's id to reuse its result.
     """
     from studiowright.batch import BatchError, load_jobs, run_batch
@@ -512,6 +565,10 @@ def run(obj: dict[str, str], batch_file: Path, keep_going: bool) -> None:
         detail = ", ".join(files) if files else record.get("error", "")
         click.echo(f"{record['id']}: {record['status']} ({record['seconds']} s) {detail}")
 
+    def waiting(seconds: float) -> None:
+        until = time.strftime("%H:%M", time.localtime(time.time() + seconds))
+        click.echo(f"Flow asked for a break; going on at {until}", err=True)
+
     async def make(studio: Studio) -> Any:
         return await run_batch(
             batch_file.resolve(),
@@ -519,8 +576,10 @@ def run(obj: dict[str, str], batch_file: Path, keep_going: bool) -> None:
             studio.video,
             run_music=studio.music_batch,
             rename=studio.rename,
+            recover=studio.recover,
             keep_going=keep_going,
             on_event=report,
+            on_wait=None if no_wait else waiting,
         )
 
     summary = _run(make, obj["profile"])
@@ -944,25 +1003,60 @@ def music_upload(obj: dict[str, str], file: Path, confirm_rights: bool, as_json:
 # --- state --------------------------------------------------------------------------------
 @main.command()
 @click.option("--limit", default=15, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Print JSON.")
 @click.pass_obj
-def jobs(obj: dict[str, str], limit: int) -> None:
-    """Recent jobs."""
-    for row in Store().recent_jobs(obj["profile"], limit):
+def jobs(obj: dict[str, str], limit: int, as_json: bool) -> None:
+    """Recent jobs. `sw job ID` shows one in full."""
+    rows = [job_record(row) for row in Store().recent_jobs(obj["profile"], limit)]
+    if as_json:
+        click.echo(json.dumps(rows, ensure_ascii=False, indent=1))
+        return
+    for row in rows:
         when = time.strftime("%m-%d %H:%M", time.localtime(row["created"]))
-        took = (
-            f"{row['finished'] - row['started']:.0f}s" if row["finished"] and row["started"] else ""
-        )
-        detail = row["error"] or ""
+        took = f"{row['seconds']:.0f}s" if row["seconds"] is not None else ""
+        detail = (row["error"] or "").splitlines()
         click.echo(
-            f"{row['id']}  {when}  {row['kind']:5}  {row['status']:7} {took:>5}  {detail[:80]}"
+            f"{row['job_id']}  {when}  {row['kind']}  {row['status']:<10}{took:>5}  "
+            f"{detail[0] if detail else ''}"
         )
 
 
 @main.command()
+@click.argument("job_id")
 @click.pass_obj
-def credits(obj: dict[str, str]) -> None:
+def job(obj: dict[str, str], job_id: str) -> None:
+    """One job's request, state, media ids and files, as JSON. Opens no browser."""
+    row = Store().job(job_id)
+    if row is None or row["profile"] != obj["profile"]:
+        raise click.ClickException(f"profile {obj['profile']!r} has no job {job_id!r}")
+    click.echo(json.dumps(job_record(row), ensure_ascii=False, indent=1))
+
+
+@main.command()
+@click.option("--all", "all_profiles", is_flag=True, help="Flow's balance of every profile.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON (Flow only).")
+@click.pass_obj
+def credits(obj: dict[str, str], all_profiles: bool, as_json: bool) -> None:
     """Credit balances of Flow and Flow Music, read live (free)."""
+    if all_profiles:
+        root = paths.home() / "profiles"
+        names = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+        balances: dict[str, int | None] = {}
+        for name in names:
+            try:
+                balances[name] = _run(lambda studio: studio.credits(), name)
+            except SystemExit:  # e.g. not signed in; the reason is on stderr
+                balances[name] = None
+        if as_json:
+            click.echo(json.dumps(balances, indent=1))
+            return
+        for name, value in balances.items():
+            click.echo(f"{name}: {'unknown' if value is None else value}")
+        return
     balance = _run(lambda studio: studio.credits(), obj["profile"])
+    if as_json:
+        click.echo(json.dumps({"profile": obj["profile"], "flow": balance}, indent=1))
+        return
     click.echo(f"Flow: {'unknown' if balance is None else balance} credits")
     music = _run(lambda studio: studio.music_library(0), obj["profile"])
     click.echo(f"Flow Music: {music['credits_remaining']} credits ({music['plan']})")
@@ -989,6 +1083,56 @@ def doctor(obj: dict[str, str], project: str | None, music: bool, as_json: bool)
             click.echo(f"screenshot: {shot}", err=True)
     if not result["ok"]:
         raise SystemExit(1)
+
+
+@main.command()
+@click.option("--live", is_flag=True, help="Read the menus Flow shows this account now (free).")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON.")
+@click.pass_obj
+def models(obj: dict[str, str], live: bool, as_json: bool) -> None:
+    """Models and what they take; withdrawn ones are marked."""
+    if live:
+        offered = _run(lambda studio: studio.offered_models(), obj["profile"])
+        if as_json:
+            click.echo(json.dumps(offered, ensure_ascii=False, indent=1))
+            return
+        for kind, names in offered.items():
+            for name, note in names.items():
+                click.echo(f"{kind}  {name}" + (f"  ({note})" if note else ""))
+        return
+    table = model_table()
+    if as_json:
+        click.echo(json.dumps(table, ensure_ascii=False, indent=1))
+        return
+    for row in table:
+        takes = ", ".join(row["takes"])
+        line = f"{row['kind']:<7}{row['model']:<20}{row['state']:<10}{takes}{row['note']}"
+        click.echo(line.rstrip())
+
+
+@main.command()
+@click.option("--dry-run", is_flag=True, help="Only show what would go and how big it is.")
+def clean(dry_run: bool) -> None:
+    """Free disk space: leftover copies, old screenshots, and Chrome's caches.
+
+    Sign-ins, the job history and your generated files are never touched. Chrome caches of a
+    profile that is running are skipped; `sw stop` it first.
+    """
+    from studiowright import housekeeping
+
+    total = 0
+    for leftover in [*housekeeping.leftovers(), *housekeeping.chrome_caches()]:
+        if not leftover.size:
+            continue
+        note = f"  ({leftover.note})" if leftover.note else ""
+        click.echo(f"{leftover.size / 1e6:8.0f} MB  {leftover.what}{note}")
+        if leftover.files:
+            total += leftover.size
+            if not dry_run:
+                housekeeping.remove(leftover)
+    if not dry_run:
+        Store().compact()
+    click.echo(f"{total / 1e6:8.0f} MB  {'can be freed' if dry_run else 'freed'}")
 
 
 @main.group()
@@ -1107,12 +1251,28 @@ def pace_show(obj: dict[str, str]) -> None:
     click.echo(f"upscales: paused for {paused / 60:.0f} min" if paused > 0 else "upscales: ok")
 
 
+@pace.command("wait")
+@click.pass_obj
+def pace_wait(obj: dict[str, str]) -> None:
+    """Return when the profile's cooldown is over (at once when there is none)."""
+    from studiowright.pacing import Governor
+
+    while (left := Governor(Store(), obj["profile"]).status()["cooldown_until"] - time.time()) > 0:
+        click.echo(f"cooling down for another {max(1, round(left / 60))} min", err=True)
+        time.sleep(min(left + 1, 300))
+
+
 @main.command()
-def mcp() -> None:
+@click.option(
+    "--no-spend",
+    is_flag=True,
+    help="Leave out every tool that can spend credits; images stay, they are free.",
+)
+def mcp(no_spend: bool) -> None:
     """Run the MCP server on stdio (for Claude Code and other agents)."""
     from studiowright.mcp_server import run
 
-    run()
+    run(no_spend=no_spend)
 
 
 if __name__ == "__main__":  # pragma: no cover

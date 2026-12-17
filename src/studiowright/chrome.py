@@ -87,12 +87,17 @@ KEEP_RUNNING_FLAGS = (
 )
 
 
+#: Flow's media are large and StudioWright rarely looks at the same one twice.
+DISK_CACHE_FLAG = f"--disk-cache-size={64 * 1024 * 1024}"
+
+
 def automation_command(chrome: Path, profile: Path, port: int, url: str = FLOW_URL) -> list[str]:
     """Chrome on ``profile`` with a loopback debugging port and the keep-running flags."""
     return [
         *_base_args(chrome, profile),
         f"--remote-debugging-port={port}",
         *KEEP_RUNNING_FLAGS,
+        DISK_CACHE_FLAG,
         url,
     ]
 
@@ -106,10 +111,11 @@ def run_sign_in(chrome: Path, profile: Path, url: str = FLOW_URL) -> int:
 def endpoint_version(port: int, timeout_s: float = 1.0) -> dict[str, str] | None:
     """Chrome's ``/json/version`` on ``port``, or None when nothing answers there."""
     try:
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/json/version", timeout=timeout_s
-        ) as r:
-            return json.loads(r.read().decode("utf-8"))
+        # Never through a proxy: HTTP_PROXY would send even a loopback address there.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{port}/json/version", timeout=timeout_s) as r:
+            version = json.loads(r.read().decode("utf-8"))
+        return version if version.get("webSocketDebuggerUrl") else None
     except (urllib.error.URLError, OSError, ValueError):
         return None
 
