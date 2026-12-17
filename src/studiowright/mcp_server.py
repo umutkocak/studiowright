@@ -13,7 +13,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from studiowright import paths
+from studiowright import __version__, paths
 from studiowright.errors import FlowError, describe
 from studiowright.flow.options import (
     COUNTS,
@@ -68,7 +68,7 @@ own subscriptions and credits.
   have the rights to the files (confirm_rights); never set it on your own.
 """
 
-server = MCPServer("studiowright", instructions=INSTRUCTIONS)
+server = MCPServer("studiowright", instructions=INSTRUCTIONS, version=__version__)
 
 #: Tools that can spend credits; ``sw mcp --no-spend`` leaves them out altogether.
 SPENDING = ("flow_generate_video", "music_generate", "music_edit", "music_chat")

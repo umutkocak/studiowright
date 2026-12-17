@@ -1,3 +1,3 @@
 """StudioWright: a fast CLI and MCP server for Google Flow and Google Flow Music."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"

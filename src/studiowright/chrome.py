@@ -23,13 +23,17 @@ import urllib.request
 import zlib
 from pathlib import Path
 
+from .errors import Charged, FlowError, NotSignedIn
+
 FLOW_URL = "https://flow.google.com/"
 PORT_BASE = 9300
 PORT_SPAN = 90
 
 
-class ChromeError(RuntimeError):
-    """Chrome could not be started or reached."""
+class ChromeError(FlowError):
+    """Chrome could not be started or reached, so nothing was sent to Flow."""
+
+    charged: Charged | None = "no"
 
 
 def find_chrome() -> Path | None:
@@ -126,7 +130,7 @@ def ensure_running(profile: Path, port: int, *, timeout_s: float = 20.0) -> dict
     if version:
         return version
     if not profile.is_dir():
-        raise ChromeError(f"profile {profile} does not exist; run `sw auth login` first")
+        raise NotSignedIn(f"the profile {profile.name!r} is not set up; run `sw auth login` first")
     subprocess.Popen(
         automation_command(require_chrome(), profile, port),
         stdin=subprocess.DEVNULL,

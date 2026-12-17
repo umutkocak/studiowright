@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 from click.testing import CliRunner
 
-from studiowright import cli, errors, paths
+from studiowright import __version__, chrome, cli, errors, mcp_server, paths
 from studiowright.flow import batchexecute as be
 from studiowright.flow import page as flow_page
 from studiowright.flow.options import OptionError, VideoOptions
@@ -247,3 +247,23 @@ async def test_a_page_that_just_loaded_settles_before_a_submit(
     monkeypatch.setattr(flow_page.asyncio, "sleep", nap)
     await flow._settle()
     assert [call.args[0] for call in nap.await_args_list] == ([wait] if wait else [])
+
+
+# Playwright's pipes are closed by the garbage collector on Windows, which warns.
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_before_the_first_sign_in_nothing_can_have_been_charged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(paths, "home", lambda: tmp_path)
+    monkeypatch.setattr(chrome, "endpoint_version", lambda port: None)
+    result = CliRunner().invoke(cli.main, ["image", "a red kite", "--json"])
+    assert result.exit_code == 3
+    details = json.loads(result.stdout)
+    assert (details["charged"], details["next_step"]) == ("no", "sign_in")
+    assert "sw auth login" in details["message"]
+    assert str(tmp_path) not in details["message"]
+    assert "No profiles yet" in CliRunner().invoke(cli.main, ["credits", "--all"]).output
+
+
+def test_the_server_tells_its_version() -> None:
+    assert mcp_server.server.version == __version__

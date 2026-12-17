@@ -1051,6 +1051,8 @@ def credits(obj: dict[str, str], all_profiles: bool, as_json: bool) -> None:
         if as_json:
             click.echo(json.dumps(balances, indent=1))
             return
+        if not names:
+            click.echo("No profiles yet. Run `sw auth login`.")
         for name, value in balances.items():
             click.echo(f"{name}: {'unknown' if value is None else value}")
         return

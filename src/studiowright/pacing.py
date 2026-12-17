@@ -155,5 +155,5 @@ class Governor:
         with self.store.connect() as db:
             row = db.execute("SELECT * FROM pacing WHERE profile = ?", (self.profile,)).fetchone()
         if not row:
-            return dict.fromkeys(STATUS_FIELDS, 0.0)
+            return dict.fromkeys(STATUS_FIELDS, 0)
         return {name: row[name] for name in STATUS_FIELDS}
