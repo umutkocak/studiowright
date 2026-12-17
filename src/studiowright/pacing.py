@@ -32,8 +32,9 @@ class PaceSettings:
     gap_s: float = 20.0
     #: Random extra delay added to every gap, so submits are not evenly spaced.
     jitter_s: float = 6.0
-    #: Pause after Flow reports unusual activity.
-    cooldown_s: float = 30 * 60
+    #: Pause after Flow reports unusual activity. Of our recorded clips tried again 30-35 min
+    #: after a refusal 4 in 10 were refused again, after 45-60 min 1 in 10.
+    cooldown_s: float = 45 * 60
 
     @classmethod
     def for_upscales(cls) -> PaceSettings:

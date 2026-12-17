@@ -166,7 +166,7 @@ def test_saved_pace_is_used_and_env_wins(store: Store, monkeypatch: pytest.Monke
     assert PaceSettings.load(store, "p").gap_s == PaceSettings.gap_s
     save_pace(store, "p", {"gap_s": 150, "jitter_s": 30, "cooldown_s": None})
     settings = PaceSettings.load(store, "p")
-    assert (settings.gap_s, settings.jitter_s, settings.cooldown_s) == (150, 30, 1800)
+    assert (settings.gap_s, settings.jitter_s, settings.cooldown_s) == (150, 30, 2700)
     assert PaceSettings.load(store, "other").gap_s == PaceSettings.gap_s
     assert Governor(store, "p").settings.gap_s == 150
     monkeypatch.setenv("STUDIOWRIGHT_GAP_S", "45")

@@ -337,6 +337,10 @@ def _raise_for_refusal(exc: be.RpcError) -> None:
 #: a cooldown.
 PAGE_MAX_AGE_S = 20 * 60
 PAGE_MAX_IDLE_S = 10 * 60
+#: A page that has only just appeared is still loading its scripts, Google's own checks among
+#: them. The first submit waits until it has been open this long (2 % of images were refused
+#: right after a page load, 0.3 % otherwise).
+PAGE_SETTLE_S = 12
 
 
 def is_stale(loaded_at: float, now: float, last_submit: float, last_refusal: float) -> bool:
@@ -459,6 +463,7 @@ class FlowPage:
         """Load a stale page again (see :func:`is_stale`); True when it was."""
         loaded = await self.loaded_at()
         if not is_stale(loaded, time.time(), last_submit, last_refusal):
+            log.info("the page is %.0f min old", (time.time() - loaded) / 60)
             return False
         log.info(
             "the page has been open for %.0f min; loading it again", (time.time() - loaded) / 60
@@ -942,6 +947,15 @@ class FlowPage:
         await self._pick(match.first)
 
     # --- generate ---------------------------------------------------------------------
+    async def _settle(self) -> None:
+        """Let a freshly loaded page finish loading before anything is submitted."""
+        with contextlib.suppress(PlaywrightTimeout):
+            await self.page.wait_for_load_state("load", timeout=PAGE_SETTLE_S * 1000)
+        young = PAGE_SETTLE_S - (time.time() - await self.loaded_at())
+        if young > 0:
+            log.info("letting the page settle for %.0f s", young)
+            await asyncio.sleep(young)
+
     async def check_attached(self, expected: int) -> None:
         """Nothing is submitted with a frame or reference missing from the prompt box."""
         found = await self.attachments()
@@ -955,6 +969,7 @@ class FlowPage:
             # Without a command the prompt would go to Flow's agent, which plans (and
             # spends) on its own.
             raise PageChanged("Flow's prompt box lost its direct command; nothing was submitted")
+        await self._settle()
         composer = self.page.locator(s.COMPOSER).first
         await composer.click()
         await self.page.keyboard.press("Control+End")

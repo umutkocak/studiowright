@@ -125,7 +125,7 @@ async def test_a_refusal_rests_chrome_and_says_how_long_to_wait(
     with pytest.raises(errors.UnusualActivity) as caught:
         await studio.video(VideoRequest("x"))
     details = errors.describe(caught.value)
-    assert details["charged"] == "no" and 1700 < details["retry_after_s"] <= 1800
+    assert details["charged"] == "no" and 2600 < details["retry_after_s"] <= 2700
     studio._session.close_chrome.assert_awaited_once()  # type: ignore[union-attr]
 
 
@@ -233,3 +233,17 @@ async def test_nothing_is_submitted_with_a_reference_missing(
     await flow.check_attached(1)
     with pytest.raises(errors.PageChanged, match="1 of 2 references; nothing was submitted"):
         await flow.check_attached(2)
+
+
+@pytest.mark.parametrize(("age", "wait"), [(2, 10), (12, None), (500, None)])
+async def test_a_page_that_just_loaded_settles_before_a_submit(
+    monkeypatch: pytest.MonkeyPatch, age: float, wait: float | None
+) -> None:
+    page = SimpleNamespace(wait_for_load_state=AsyncMock())
+    flow = FlowPage(page, PROJECT)  # type: ignore[arg-type]
+    monkeypatch.setattr(flow, "loaded_at", AsyncMock(return_value=1000.0))
+    monkeypatch.setattr(flow_page, "time", SimpleNamespace(time=lambda: 1000.0 + age))
+    nap = AsyncMock()
+    monkeypatch.setattr(flow_page.asyncio, "sleep", nap)
+    await flow._settle()
+    assert [call.args[0] for call in nap.await_args_list] == ([wait] if wait else [])
