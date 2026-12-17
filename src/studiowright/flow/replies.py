@@ -16,6 +16,9 @@ IMAGE_URL_PREFIX = "https://flow-content.google/image/"
 VIDEO_URL_PREFIX = "https://flow-content.google/video/"
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _URL_UUID = re.compile(r"/(?:image|video)/([0-9a-f-]{36})")
+_ASB_URL = re.compile(
+    r"https://(?:lh3\.googleusercontent\.com|flow\.google\.com)/asb/([^=?\"'\s]+)"
+)
 
 #: Video record status codes seen on the wire.
 STATUS_QUEUED = 6
@@ -42,6 +45,19 @@ def strings(value: Any) -> list[str]:
 def url_media_id(url: str) -> str | None:
     match = _URL_UUID.search(url)
     return match.group(1) if match else None
+
+
+def asb_token(url: str) -> str | None:
+    match = _ASB_URL.search(url)
+    return match.group(1) if match else None
+
+
+def asb_image_url(token: str) -> str:
+    return f"https://lh3.googleusercontent.com/asb/{token}=s0"
+
+
+def asb_video_url(token: str) -> str:
+    return f"https://flow.google.com/asb/{token}=mm,18,15"
 
 
 @dataclass(frozen=True)
@@ -91,6 +107,7 @@ def image_results(payload: Any) -> list[ImageResult]:
     # An image tuple holds a details list with the signed URL and, later in the same
     # tuple, a bare [width, height] pair.
     sizes: dict[str, tuple[int, int]] = {}
+    asb_urls: dict[str, str] = {}
     for node in walk(payload):
         if not isinstance(node, list):
             continue
@@ -99,17 +116,21 @@ def image_results(payload: Any) -> list[ImageResult]:
             for child in node
             if isinstance(child, list)
             and len(child) == 2
-            and all(isinstance(n, int) for n in child)
+            and all(isinstance(n, int) and not isinstance(n, bool) for n in child)
         ]
-        if not pairs:
-            continue
+        node_id = node[0] if node and is_uuid(node[0]) else None
         for child in node:
             if not isinstance(child, list):
                 continue
             for url in (s for s in child if isinstance(s, str)):
-                media_id = url_media_id(url) if url.startswith(IMAGE_URL_PREFIX) else None
-                if media_id:
-                    sizes[media_id] = (pairs[-1][0], pairs[-1][1])
+                if url.startswith(IMAGE_URL_PREFIX):
+                    media_id = url_media_id(url)
+                    if media_id and pairs:
+                        sizes[media_id] = (pairs[-1][0], pairs[-1][1])
+                elif node_id and (token := asb_token(url)):
+                    asb_urls.setdefault(node_id, asb_image_url(token))
+                    if pairs:
+                        sizes[node_id] = (pairs[-1][0], pairs[-1][1])
     workflows = workflow_ids(payload)
     results: dict[str, ImageResult] = {}
     for url in strings(payload):
@@ -120,6 +141,10 @@ def image_results(payload: Any) -> list[ImageResult]:
                 results[media_id] = ImageResult(
                     media_id, url, width, height, workflows.get(media_id)
                 )
+    for media_id, url in asb_urls.items():
+        if media_id not in results:
+            width, height = sizes.get(media_id, (None, None))
+            results[media_id] = ImageResult(media_id, url, width, height, workflows.get(media_id))
     return list(results.values())
 
 
@@ -173,8 +198,16 @@ def video_records(payload: Any, project_id: str | None = None) -> list[VideoReco
         details = node[5] if isinstance(node[5], list) else []
         if len(details) > 8 and isinstance(details[8], list) and details[8]:
             status = details[8][0] if isinstance(details[8][0], int) else None
-        video_url = next((s for s in strings(node) if s.startswith(VIDEO_URL_PREFIX)), None)
-        poster_url = next((s for s in strings(node) if s.startswith(IMAGE_URL_PREFIX)), None)
+        all_strings = strings(node)
+        video_url = next((s for s in all_strings if s.startswith(VIDEO_URL_PREFIX)), None)
+        poster_url = next((s for s in all_strings if s.startswith(IMAGE_URL_PREFIX)), None)
+        token = next((t for s in all_strings if (t := asb_token(s))), None)
+        if token is not None:
+            is_clip = len(node) > 7 and isinstance(node[7], list)
+            if video_url is None and is_clip and status in (None, STATUS_DONE):
+                video_url = asb_video_url(token)
+            if poster_url is None:
+                poster_url = asb_image_url(token)
         found[node[0]] = VideoRecord(node[2], node[0], status, video_url, poster_url)
     return list(found.values())
 
@@ -188,6 +221,29 @@ def media_urls(payload: Any) -> dict[str, dict[str, str]]:
                 media_id = url_media_id(text)
                 if media_id:
                     urls.setdefault(media_id, {}).setdefault(kind, text)
+    for node in walk(payload):
+        if not (
+            isinstance(node, list)
+            and len(node) >= 7
+            and is_uuid(node[0])
+            and is_uuid(node[1])
+            and is_uuid(node[2])
+        ):
+            continue
+        status = None
+        details = node[5] if isinstance(node[5], list) else []
+        if len(details) > 8 and isinstance(details[8], list) and details[8]:
+            status = details[8][0] if isinstance(details[8][0], int) else None
+        token = next((t for s in strings(node) if (t := asb_token(s))), None)
+        if token is None:
+            continue
+        entry = urls.setdefault(node[0], {})
+        if len(node) > 7 and isinstance(node[7], list):
+            if status in (None, STATUS_DONE):
+                entry.setdefault("video", asb_video_url(token))
+            entry.setdefault("image", asb_image_url(token))
+        else:
+            entry.setdefault("image", asb_image_url(token))
     return urls
 
 

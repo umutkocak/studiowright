@@ -354,7 +354,7 @@ def image(
 @click.option(
     "--model",
     type=click.Choice(VIDEO_MODELS),
-    default=VideoModel.OMNI_FLASH.value,
+    default=VideoModel.OMNI_FLASH_1_2.value,
     show_default=True,
 )
 @click.option(
@@ -601,12 +601,12 @@ def music() -> None:
 @click.argument("sound")
 @_lyrics_options
 @click.option("--bpm", type=int, help="Tempo; default: Flow decides.")
-@click.option("--length", help="Length, 1:00-3:00 (e.g. 1:30 or 90); default: Flow decides.")
+@click.option("--length", help="Length, 0:30-5:00 (e.g. 1:30 or 90); default: Flow decides.")
 @click.option("--seed", type=int, help="Seed for repeatable results.")
 @click.option(
     "--model",
     type=click.Choice([m.value for m in MusicModel]),
-    default=MusicModel.LYRIA_3_5.value,
+    default=MusicModel.LYRIA_4.value,
     show_default=True,
 )
 @click.option("--title", help="Song title.")

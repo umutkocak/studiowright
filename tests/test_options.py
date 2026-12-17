@@ -17,12 +17,14 @@ def test_image_defaults_are_nano_banana_2_1_landscape_x1() -> None:
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
+        ("nano-banana-3", o.ImageModel.NANO_BANANA_3),
         ("nano-banana-pro", o.ImageModel.NANO_BANANA_PRO),
         ("NANO_BANANA_2_LITE", o.ImageModel.NANO_BANANA_2_LITE),
     ],
 )
 def test_image_model_accepts_value_or_name(value: str, expected: o.ImageModel) -> None:
     assert o.ImageOptions.build(model=value).model is expected
+    assert o.ImageModel.NANO_BANANA_3.label == "Nano Banana 3"
 
 
 @pytest.mark.parametrize("aspect", ["16:9", "4:3", "1:1", "3:4", "9:16"])
@@ -43,10 +45,13 @@ def test_video_rejects_image_only_aspects() -> None:
 
 
 def test_omni_validates_duration_and_resolution() -> None:
+    assert o.VideoOptions.build().model is o.VideoModel.OMNI_FLASH_1_2
     opts = o.VideoOptions.build(model="omni-flash", resolution="360p", duration=4)
     assert (opts.resolution, opts.duration) == ("360p", 4)
     with pytest.raises(o.OptionError, match="duration"):
-        o.VideoOptions.build(duration=5)
+        o.VideoOptions.build(model="omni-flash", duration=5)
+    with pytest.raises(o.OptionError, match="duration"):
+        o.VideoOptions.build(duration=2)
     with pytest.raises(o.OptionError, match="resolution"):
         o.VideoOptions.build(resolution="1080p")
 
@@ -73,6 +78,8 @@ def test_count_pattern_is_exact() -> None:
     [
         ("x1 x2 x3 x4 Üretme işlemi için 4 kredi kullanılır", 4),
         ("4s 6s 8s 10s Generating will use 12 credits", 12),
+        ("生成将花费 4 个点数", 4),
+        ("8 积分", 8),
         ("no price here 8s 720p", None),
     ],
 )
@@ -80,6 +87,16 @@ def test_credit_price(text: str, price: int | None) -> None:
     from studiowright.flow.page import credit_price
 
     assert credit_price(text) == price
+
+
+def test_new_flow_ui_selectors() -> None:
+    from studiowright.flow import selectors as s
+
+    assert s.CREDIT_COST == "flow-credit-cost-label a.credit-cost-link"
+    assert s.ASPECT_MENU_BUTTON == "button.aspect-ratio-menu-trigger"
+    assert s.COMMAND_CHIP == "flow-prompt-box flow-direct-command-chip"
+    assert "direct-command-chip-remove" in s.BOX_CLEAR
+    assert s.MODE_ANIMATE == "motion_blur"
 
 
 def test_omni_1_2_takes_any_whole_second_from_3_to_15() -> None:

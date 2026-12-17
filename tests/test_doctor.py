@@ -31,7 +31,7 @@ async def test_checks_record_ok_warn_and_fail() -> None:
 
 def test_missing_labels_match_the_end_of_menu_entries() -> None:
     wanted = [m.label for m in ImageModel]
-    offered = ["🍌 Nano Banana 2.1", "🍌 Nano Banana Pro", "Imagen 4"]
+    offered = ["🍌 Nano Banana 3", "🍌 Nano Banana 2.1", "🍌 Nano Banana Pro", "Imagen 4"]
     assert missing_labels(offered, wanted) == ["Nano Banana 2 Lite"]
     # "Nano Banana 2" must not count as offered because "Nano Banana 2.1" is.
     assert missing_labels(["Nano Banana 2.1"], ["Nano Banana 2"]) == ["Nano Banana 2"]

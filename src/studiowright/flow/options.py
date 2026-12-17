@@ -16,6 +16,7 @@ class OptionError(ValueError):
 
 
 class ImageModel(Enum):
+    NANO_BANANA_3 = "nano-banana-3"
     NANO_BANANA_2_1 = "nano-banana-2.1"
     NANO_BANANA_PRO = "nano-banana-pro"
     NANO_BANANA_2_LITE = "nano-banana-2-lite"
@@ -23,6 +24,7 @@ class ImageModel(Enum):
     @property
     def label(self) -> str:
         return {
+            ImageModel.NANO_BANANA_3: "Nano Banana 3",
             ImageModel.NANO_BANANA_2_1: "Nano Banana 2.1",
             ImageModel.NANO_BANANA_PRO: "Nano Banana Pro",
             ImageModel.NANO_BANANA_2_LITE: "Nano Banana 2 Lite",
@@ -126,7 +128,7 @@ class ImageOptions:
 
 @dataclass(frozen=True)
 class VideoOptions:
-    model: VideoModel = VideoModel.OMNI_FLASH
+    model: VideoModel = VideoModel.OMNI_FLASH_1_2
     mode: VideoMode = VideoMode.FRAMES
     aspect: Aspect = Aspect.LANDSCAPE
     resolution: str | None = "720p"
@@ -136,7 +138,7 @@ class VideoOptions:
     @classmethod
     def build(
         cls,
-        model: VideoModel | str = VideoModel.OMNI_FLASH,
+        model: VideoModel | str = VideoModel.OMNI_FLASH_1_2,
         mode: VideoMode | str = VideoMode.FRAMES,
         aspect: Aspect | str = Aspect.LANDSCAPE,
         resolution: str | None = "720p",

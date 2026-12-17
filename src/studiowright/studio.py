@@ -364,6 +364,13 @@ class Studio:
                             raise FlowError(f"no downloadable file for {media_id} (yet)")
                         default = ".mp4" if "video" in found else ".jpg"
                         target = await flow.download(url, out / f"{media_id}{default}")
+                        if "video" in found:
+                            real = suffix_for(target.read_bytes()[:12], ".mp4")
+                            if real != ".mp4":
+                                target.unlink(missing_ok=True)
+                                raise FlowError(
+                                    f"downloaded {real} bytes instead of a video for {media_id}"
+                                )
                     files.append(str(target))
                 except FlowError as exc:
                     # One medium's problem must not cost the others in a bulk download.
@@ -558,6 +565,11 @@ class Studio:
                 target = out / f"{stem}-{number}{default_suffix}"
                 await flow.download(url, target)
                 real_suffix = suffix_for(target.read_bytes()[:12], default_suffix)
+                if default_suffix == ".mp4" and real_suffix != ".mp4":
+                    target.unlink(missing_ok=True)
+                    raise FlowError(
+                        f"downloaded {real_suffix} bytes instead of a video for {media_id}"
+                    )
                 if real_suffix != default_suffix:
                     target = target.rename(target.with_suffix(real_suffix))
             files.append(str(target))
@@ -687,9 +699,10 @@ class Studio:
                 frame_ids = await self._media_ids(flow, frames)
                 ref_ids = await self._media_ids(flow, request.refs)
             await flow.reset()
-            if options.mode is VideoMode.FRAMES and frame_ids:
+            has_frames = options.mode is VideoMode.FRAMES and bool(frame_ids)
+            if has_frames:
                 await flow.set_start_frame(frame_ids[0])
-            credits = await flow.apply_video_options(options)
+            credits = await flow.apply_video_options(options, has_frames=has_frames)
             if request.dry_run:
                 result = {
                     "job_id": job_id,

@@ -5,21 +5,23 @@ Notes from StudioWright's own probes on flowmusic.app (October 2026). The spikes
 
 ## Shape of the app
 
-Flow Music is a chat app with a compose panel. The **Producer** agent does most things
-through tools (`audio__create_song`, `audio__render_edit`, `audio__apply_effect`,
-`audio__split_stems`, `lyrics__register`, …); the compose panel and the song menus are
-shortcuts that call the same tools. Sign-in is separate from Flow's (`sw auth login --url
-https://www.flowmusic.app/`), and so is the credit balance.
+Flow Music is an ongoing Producer chat (`kind: "main"`, `/session`) where style and lyrics
+attach via modal dialogs (`+` → `Style`, `+` → `Lyrics`). The **Producer** agent uses
+Lyria / audio tools (`lyria__generate_song`, `lyria__edit_song`, `audio__create_song`,
+`audio__render_edit`, `audio__apply_effect`, `audio__split_stems`, `lyrics__register`, …).
+Sign-in is separate from Flow's (`sw auth login --url https://www.flowmusic.app/`), and so
+is the credit balance.
 
 | Feature | Where in the UI | StudioWright |
 | --- | --- | --- |
-| New song / instrumental | compose panel → Generate | `sw music create`, `music_generate` |
-| Extend, Cover, Replace | song menu → Remix → … (panel in edit mode) | `sw music extend/cover/replace`, `music_edit` |
-| Variation | song menu → Remix → Variation | `sw music variation`, `music_edit(mode="variation")` |
-| Trim | song menu → Remix → Trim (dialog) | `sw music trim`, `music_edit(mode="trim")` |
+| New song / instrumental | `+` → Style & Lyrics → Send | `sw music create`, `music_generate` |
+| Extend | song menu → Open in editor → Extend → Send | `sw music extend`, `music_edit` |
+| Cover, Replace | song menu → Remix → Send | `sw music cover/replace`, `music_edit` |
+| Variation | song menu → Open in editor → Make another take | `sw music variation`, `music_edit(mode="variation")` |
+| Trim | song menu → Trim (slider dialog → Save trim) | `sw music trim`, `music_edit(mode="trim")` |
 | Split stems | song menu → Split stems | `sw music stems`, `music_stems` |
 | Download WAV / M4A / MP3 | song menu → Download | `sw music download`, `music_download` |
-| Video templates (Modern, Player, Simple) | song menu → Download → Download video | `sw music video`, `music_video` |
+| Video templates (Modern, Player, Simple) | song menu → Create video | `sw music video`, `music_video` |
 | AI music video | Producer conversation (song + subject image + style image) | `sw music chat`, `music_chat` |
 | Producer chat (lyrics, ideas, remix my music, …) | chat box | `sw music chat`, `music_chat` |
 | Upload your audio (max 40 MB) | chat "+" → Audio | `sw music upload`, `music_upload` |
@@ -35,17 +37,20 @@ organise or socialise songs rather than make them.
 - `GET /__api/billing/credits` → `data.credits_remaining`; `GET /__api/billing/subscription`
   → `data.subscription_tier`. Both are fetched by the page on load. An in-page fetch of
   these fails because the app adds its own auth header, so StudioWright only reads them.
-- `POST /__api/producer/tool-call` (panel and menu actions) and `POST /__api/conversation`
-  (chat messages) return `{"job_id"}`.
-- `GET /__api/messages/<job>/stream?last_id=0` is a server-sent-event stream:
-  `begin`, `conversation_id {id}`, `part {index, status: start|delta|final, part}`,
-  `message {parts}`, `complete`, `suggestion {parts}`, `final`. Parts have `part_kind`
-  `user-prompt`, `text`, `tool-call` (`tool_name`, `args`) or `tool-return`. The
-  suggestions are a `synthetic__suggest_actions` tool call.
+- `POST /__api/mono/conversation` (main chat, 2026-12-17), `POST /__api/mono/conversation/sends`,
+  `POST /__api/mono/tool-call`, `POST /__api/producer/tool-call`, and `POST /__api/conversation`
+  return `{"job_id", "conversation_id", …}`.
+- Main chat uses a persistent SSE stream `GET /__api/mono/conversations/<id>/stream` (never
+  closes on its own) and fetches turn history via
+  `GET /__api/mono/conversations/<id>?since=<msg_id>` once the turn finishes (`messages` list
+  with `kind: "response"`, `parts` containing `text`, `tool-call`, `synthetic__suggest_actions`).
+- Legacy sessions use `GET /__api/messages/<job>/stream?last_id=0` (SSE events ending with
+  `final`).
 - `GET /__api/audio-create-song-status/<op>` → `status` (`complete`), `clip_id`.
-- `POST /__api/clips` → `{"clips": {id: record}}`; `GET /__api/clips/auth-user?…&filter=generations`
-  → `{"clips": [record]}`. A record has `op_type` (e.g. `audio__render_edit`), `duration
-  {status, value}`, `title`, `lyrics`, `wav_url`, `audio_url` (M4A), `image_url`,
+- `POST /__api/clips` → `{"clips": {id: record}}`; `GET /__api/clips/auth-user?…`
+  → `{"clips": [record]}`. A record has `op_type` (e.g. `lyria__generate_song`,
+  `create_song`, `audio__apply_effect`, `audio__render_edit`, `audio__split_stems`),
+  `duration {status, value}`, `title`, `lyrics`, `wav_url`, `audio_url` (M4A), `image_url`,
   `video_url`, `created_at`.
 - `wav_url` of edited songs can 404 for a while; the Download menu
   (`GET /__api/download/audio/<id>?format=wav|mp3|m4a`) converts on demand.
@@ -59,6 +64,15 @@ organise or socialise songs rather than make them.
 
 ## UI facts
 
+- **Style & Lyrics dialogs (2026-12-17).** Opened from `+` (`button[aria-label='Add audio or image']`).
+  In Style: textarea, model (`Lyria 4` default, `Lyria 3.5`, `Lyria 3 Pro`), BPM popover,
+  Duration popover (`0:30`–`5:00` presets or `input[aria-label='Song length']` slider),
+  `input[aria-label='Seed']`. In Lyrics: `button[aria-label='Toggle instrumental mode']`
+  switch + textarea. Both dialogs save on `button[data-sheet-primary-action]` (its
+  `aria-label` flips from `Close` to `Done` when dirty; pressing `Escape` discards edits).
+  Existing chips are cleared with `Remove style` / `Remove lyrics` before filling.
+- **Trim dialog.** `[role='slider'][aria-label='Trim start']` and `Trim end` sliders +
+  `button[aria-label='Save trim']`.
 - The song page's own "…" menu is `main button[aria-haspopup='menu']`; the player bar's
   "More options for …" button sits outside `<main>` and belongs to whatever is playing.
 - Radix submenus close when the pointer travels diagonally, so menus are walked with the
@@ -93,6 +107,6 @@ organise or socialise songs rather than make them.
 | MP3 / converted WAV download | 11-13 s | 0 |
 | Cover from a prompt | ~15 s | about 0.5 |
 
-Audio is 48 kHz 16-bit stereo WAV. Lengths are 1:00-3:00 for new songs; an extension can
-reach past that. The Producer sometimes returns two takes and asks which is better
-("No credits used"); StudioWright saves both.
+Audio is 48 kHz 16-bit stereo WAV. Lengths are 0:30-5:00 for new songs (`Lyria 4` default);
+an extension can reach past that. The Producer sometimes returns two takes and asks which
+is better ("No credits used"); StudioWright saves both.

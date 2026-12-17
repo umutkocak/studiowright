@@ -83,10 +83,10 @@ def test_upload_result_rejects_shape_without_id() -> None:
     raise AssertionError("expected ValueError")
 
 
-def video_record(status: int, with_url: bool) -> list:
-    details = [None] * 14
+def video_record(status: int, with_url: bool) -> list[object]:
+    details: list[object] = [None] * 14
     details[8] = [status]
-    media_info = [[None] * 13]
+    media_info: list[list[object]] = [[None] * 13]
     if with_url:
         media_info[0][8] = f"https://flow-content.google/video/{CLIP}?Expires=1&Signature=x"
         details[10] = f"https://flow-content.google/image/{CLIP}?Expires=1&Signature=y"
@@ -140,3 +140,35 @@ def test_credit_balance_from_a_video_submit_reply() -> None:
     assert credit_balance([None, True, []]) is None
     assert credit_balance(["x", 5, []]) is None
     assert credit_balance({"credits": 5}) is None
+
+
+def test_asb_urls_extracted_for_images_videos_and_media_urls() -> None:
+    token = "AB12cd34_EF56gh"
+    img_asb = f"https://lh3.googleusercontent.com/asb/{token}=w512"
+    vid_asb = f"https://flow.google.com/asb/{token}=mm,18,15"
+    assert r.asb_token(img_asb) == token
+    assert r.asb_token(vid_asb) == token
+
+    # Image tuple with /asb/ URL and size pair
+    img_node = [IMG, PROJECT, WF, None, None, [img_asb], [1376, 768]]
+    imgs = r.image_results([[img_node]])
+    assert len(imgs) == 1
+    assert imgs[0].media_id == IMG
+    assert imgs[0].url == f"https://lh3.googleusercontent.com/asb/{token}=s0"
+    assert (imgs[0].width, imgs[0].height) == (1376, 768)
+
+    # Video tuple with /asb/ URL and STATUS_DONE
+    details: list[object] = [None] * 10
+    details[8] = [r.STATUS_DONE]
+    vid_node = [CLIP, PROJECT, CLIP_WF, None, None, details, None, [[vid_asb]]]
+    recs = r.video_records([[vid_node]], project_id=PROJECT)
+    assert len(recs) == 1
+    assert recs[0].video_url == f"https://flow.google.com/asb/{token}=mm,18,15"
+    assert recs[0].poster_url == f"https://lh3.googleusercontent.com/asb/{token}=s0"
+
+    urls = r.media_urls([[vid_node], [img_node]])
+    assert urls[CLIP] == {
+        "video": f"https://flow.google.com/asb/{token}=mm,18,15",
+        "image": f"https://lh3.googleusercontent.com/asb/{token}=s0",
+    }
+    assert urls[IMG] == {"image": f"https://lh3.googleusercontent.com/asb/{token}=s0"}

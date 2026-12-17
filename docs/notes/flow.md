@@ -46,17 +46,23 @@ request the page signed would be circumvention. So:
 
   | RPC | Role |
   | --- | --- |
-  | `ogiZ0b` | image generation (one held reply, no polling) |
+  | `ogiZ0b` | legacy image generation (one held reply, no polling) |
+  | `bOKtO` | agent-centric image / video submit (2026-12-17) |
+  | `iFxMud` | agent-centric image / video status poll (2026-12-17) |
   | `maseQ` | upload |
-  | `YhhmEf` / `eb1hJf` / `MZZa6b` / `nprQif` | video: text / start frame / ingredients / start+end |
+  | `YhhmEf` / `eb1hJf` / `MZZa6b` / `nprQif` | legacy video: text / start frame / ingredients / start+end |
   | `jwpduf` | video status poll (every ~5 s) |
   | `as29s` | fresh signed URLs (fetched by the edit view) |
   | `jHPbke` | project creation (token-free) |
   | `Zzl0ze` | the project's media list, loaded with the project page (2026-10-25) |
   | `SPrCad` | upscale behind a 2K/4K download; refused with code 7 / `PUBLIC_ERROR_UNUSUAL_ACTIVITY` after ~45 upscales in 37 min (2026-10-11) |
 
+- **Image & video URLs.** Legacy replies use `https://flow-content.google/image/<id>?…` and
+  `https://flow-content.google/video/<id>?…`. Agent-centric (`bOKtO`/`iFxMud`) replies also
+  return `/asb/` URLs: `https://lh3.googleusercontent.com/asb/<token>=s0` (image/poster) and
+  `https://flow.google.com/asb/<token>=mm,18,15` (video when `status` is `3` / done).
 - **Image reply.** One tuple per image: `[media_id, _, workflow_id, …, [DETAILS, _, [w, h]]]`
-  with a signed `flow-content.google` URL in DETAILS.
+  with a signed `flow-content.google` or `/asb/` URL in DETAILS.
 - **Video record.** `[media_id, project_id, workflow_id, …, DETAILS]`, status at
   `DETAILS[8][0]`: 6 queued, 2 running, 3 done. New clips are recognized by this shape in
   any reply, because ingredients mode never fetches the finished URL on its own.
@@ -100,15 +106,20 @@ request the page signed would be circumvention. So:
   language, so selectors use them: `more_vert` → `add_2` attaches a reference,
   `motion_blur` (Animate) sets a start frame, `crop_free` / `chrome_extension` pick the
   frames / ingredients mode.
-- Settings live in an overlay pane with radio groups (aspect, count, model, duration,
-  resolution); the pane sometimes needs a second click to open.
-- The end frame is set from the empty chip → the asset whose `/asb/<token>` matches the
-  grid image → "add to prompt".
-- Upload: Ctrl+U after blurring the composer, with the toolbar's add → upload as a
-  fallback. Do not reload after an upload: a reloaded grid lags one upload behind.
-- Sized downloads come from the edit view's download menu; entries are matched by their
-  leading token (1K, 2K, 270p, 360p, 720p, 1080p, 4K). The button is disabled until the
-  medium has loaded.
+- **Agent-centric UI (2026-12-17).** Projects open in `flow-prompt-box.is-agent-centric`
+  with walkthrough dialogs (`.walkthrough-dialog button.walkthrough-action-button`). Typing
+  `/` in the composer opens `button.direct-command-option` slash commands (`image` →
+  `/image`, `videocam` → `/video`, `motion_blur` → `/animate`), attaching a
+  `flow-direct-command-chip` (removed via `button.direct-command-chip-remove`, excluded
+  from `BOX_CLEAR`) and revealing `.settings-trigger-button`.
+- Settings live in `.cdk-overlay-pane` (`flow-prompt-box-settings`). Model selector uses
+  `button:has(span.model-select-trigger-content)` with `span.label` (`Nano Banana 3`,
+  `Omni 1.2 Flash`, etc.) and `span.caption`. Image aspect ratios live under
+  `button.aspect-ratio-menu-trigger` → `.aspect-ratio-menu-panel [role='menuitemradio']`.
+- Credit cost appears in `flow-credit-cost-label a.credit-cost-link` inside the settings
+  pane (including zh-CN `点数` / `积分`).
+- Upload uses `button.add-menu-trigger` → `button[icon='upload']` (plus Ctrl+U fallback).
+  Edit-view sized downloads prefer `button.mat-mdc-menu-trigger:has(mat-icon:text-is('download'))`.
 
 **Omni 1.2 Flash (2026-11-07).** The model menu lists it first. Each entry keeps the
 model's name in `span.label`; Omni 1.1, Veo Fast and Veo Quality also carry a caption

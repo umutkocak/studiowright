@@ -77,7 +77,7 @@ async def flow_options() -> dict[str, Any]:
         },
         "video": {
             "models": [m.value for m in VideoModel],
-            "default_model": VideoModel.OMNI_FLASH.value,
+            "default_model": VideoModel.OMNI_FLASH_1_2.value,
             "modes": {
                 "frames": "optional start/end frames; text-only when none",
                 "ingredients": "up to several reference images",
@@ -125,7 +125,7 @@ async def flow_generate_image(
 @server.tool()
 async def flow_generate_video(
     prompt: str,
-    model: str = VideoModel.OMNI_FLASH.value,
+    model: str = VideoModel.OMNI_FLASH_1_2.value,
     mode: str = VideoMode.FRAMES.value,
     start: str | None = None,
     end: str | None = None,
@@ -183,7 +183,7 @@ async def music_generate(
     bpm: int | None = None,
     length: str | None = None,
     seed: int | None = None,
-    model: str = MusicModel.LYRIA_3_5.value,
+    model: str = MusicModel.LYRIA_4.value,
     title: str | None = None,
     cover_image: str | None = None,
     cover_prompt: str | None = None,
@@ -195,7 +195,7 @@ async def music_generate(
 
     sound: style, instruments, mood (e.g. "calm documentary underscore, soft piano").
     lyrics: song lyrics (any language); leave empty for an instrumental.
-    length: "1:00"-"3:00" or seconds. model: "lyria-3.5" (default) or "lyria-3-pro".
+    length: "0:30"-"5:00" or seconds. model: "lyria-4" (default) or "lyria-3.5".
     cover_image (a local file) or cover_prompt sets the song's cover art.
     audio_format: "wav" (48 kHz), "m4a" or "mp3". About 5 Flow Music credits per song.
     Returns the saved files and each song's id (for music_edit, music_stems, ...).
