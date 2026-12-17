@@ -52,7 +52,8 @@ own subscriptions and credits.
   charges in Flow's own settings pane, not here). Ask before generating many videos.
 - Each call takes real time: about 20-30 s for an image, 30-90 s for a clip.
 - Calls are queued and paced per profile so Flow is not flooded. If Flow reports unusual
-  activity the profile cools down (45 min, longer if it happens again); do not retry during a cooldown.
+  activity the profile cools down (45 min, longer if it happens again); do not retry
+  before that.
 - References and frames accept a local file path (uploaded once, then reused by content)
   or a Flow media id returned by an earlier call.
 - Every result lists the saved file paths and the media ids, which later calls can reuse.
