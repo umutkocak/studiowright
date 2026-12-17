@@ -215,7 +215,7 @@ def _music_job(
             bpm=job.get("bpm"),
             length=job.get("length"),
             seed=job.get("seed"),
-            model=job.get("model", "lyria-3.5"),
+            model=job.get("model", MusicRequest.model.value),
             title=job.get("title"),
             audio_format=audio_format,
             out_dir=out,

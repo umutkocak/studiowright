@@ -29,7 +29,6 @@ from studiowright.music.options import (
     AudioFormat,
     ChatRequest,
     EditRequest,
-    MusicModel,
     MusicRequest,
     VideoTemplate,
 )
@@ -222,7 +221,7 @@ async def music_generate(
     bpm: int | None = None,
     length: str | None = None,
     seed: int | None = None,
-    model: str = MusicModel.LYRIA_3_5.value,
+    model: str = MusicRequest.model.value,
     title: str | None = None,
     cover_image: str | None = None,
     cover_prompt: str | None = None,
@@ -234,7 +233,8 @@ async def music_generate(
 
     sound: style, instruments, mood (e.g. "calm documentary underscore, soft piano").
     lyrics: song lyrics (any language); leave empty for an instrumental.
-    length: "1:00"-"3:00" or seconds. model: "lyria-3.5" (default) or "lyria-3-pro".
+    length: "0:15"-"5:00" or seconds, in steps of 5 s. model: "lyria-4" (default) or
+    "lyria-3.5" ("lyria-3-pro" is inactive: Flow Music no longer offers it).
     cover_image (a local file) or cover_prompt sets the song's cover art.
     audio_format: "wav" (48 kHz), "m4a" or "mp3". About 5 Flow Music credits per song.
     Returns the saved files and each song's id (for music_edit, music_stems, ...).

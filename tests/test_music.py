@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -24,21 +27,22 @@ from studiowright.music.options import (
     parse_time,
     song_id,
 )
-from studiowright.music.page import stem_name
-from studiowright.music.wire import Turn, clips_in, sse_events, upload_state
+from studiowright.music.page import SONG_KINDS, Watch, stem_name
+from studiowright.music.stream import ChatStream
+from studiowright.music.wire import Clip, Turn, clips_in, sse_events, upload_state
 
 SONG = "1e4f82e9-fe67-4e71-b538-5637f04adf1b"
 
 
 @pytest.mark.parametrize(
     ("value", "seconds"),
-    [("0:30", 30), ("1:30", 90), ("90", 90), (120, 120), ("5:00", 300), (None, None)],
+    [("0:15", 15), ("0:30", 30), ("1:30", 90), ("90", 90), (120, 120), ("5:00", 300), (None, None)],
 )
 def test_parse_length(value: Any, seconds: int | None) -> None:
     assert parse_length(value) == seconds
 
 
-@pytest.mark.parametrize("value", ["0:29", "5:01", "abc", 29, 301])
+@pytest.mark.parametrize("value", ["0:14", "5:01", "abc", 14, 301])
 def test_parse_length_rejects_out_of_range(value: Any) -> None:
     with pytest.raises(OptionError):
         parse_length(value)
@@ -262,8 +266,6 @@ def test_turn_merges_mono_conversation_messages() -> None:
 
 
 async def test_watch_handles_mono_conversation_and_clips() -> None:
-    from studiowright.music.page import SONG_KINDS, Watch
-
     with Watch(_QuietPage(), kinds=SONG_KINDS) as watch:  # type: ignore[arg-type]
         watch.submitted = 1
         watch.bodies.append(
@@ -330,3 +332,80 @@ async def test_watch_reports_a_job_that_never_started() -> None:
 
     with Watch(_QuietPage()) as watch, pytest.raises(NotStarted):  # type: ignore[arg-type]
         await watch.wait(timeout_s=10, min_clips=1, need_turn=True, start_s=0.5)
+
+
+def test_lyria_3_pro_is_inactive_but_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STUDIOWRIGHT_ALLOW_RETIRED", raising=False)
+    with pytest.raises(OptionError, match="withdrew it in December 2026; use lyria-4"):
+        MusicRequest.build("pop", model="lyria-3-pro")
+    monkeypatch.setenv("STUDIOWRIGHT_ALLOW_RETIRED", "1")
+    assert MusicRequest.build("pop", model="lyria-3-pro").model is MusicModel.LYRIA_3_PRO
+
+
+async def test_a_song_counts_as_done_when_its_status_is_no_longer_asked_for() -> None:
+    """ "Make another take" reads the status once ("queued") and then only the song."""
+    clip = {
+        "id": SONG,
+        "op_id": "op-1",
+        "op_type": "lyria__generate_song",
+        "duration": {"status": "completed", "value": "30.04"},
+        "wav_url": f"https://media.flowmusic.app/clips/{SONG}.wav",
+    }
+    with Watch(_QuietPage(), kinds=SONG_KINDS) as watch:  # type: ignore[arg-type]
+        watch.submitted = 1
+        status = {"operation_id": "op-1", "status": "queued", "clip_id": None}
+        for path, body in (
+            ("/mono/tool-call", {"job_id": "j1", "conversation_id": "c1"}),
+            ("/audio-create-song-status/op-1", status),
+            ("/clips", {"clips": {SONG: clip}}),
+        ):
+            watch.bodies.append((path, 200, json.dumps(body)))
+        watch.bodies.append(
+            ("/messages/j1/stream?last_id=0", 200, "event: final\ndata: {}\n\n"),
+        )
+        await watch.wait(timeout_s=5, min_clips=1, settle_s=0.05)
+    assert [c.clip_id for c in watch.ready_clips()] == [SONG]
+
+
+async def test_the_previous_jobs_song_is_not_taken_for_a_new_one() -> None:
+    ahead = timedelta(seconds=90)  # Flow Music's clock runs ahead of this computer's
+    server_now = datetime.now(UTC) + ahead
+    with Watch(_QuietPage()) as watch:  # type: ignore[arg-type]
+        reply = SimpleNamespace(
+            url="https://www.flowmusic.app/__api/clips",
+            headers={"date": format_datetime(server_now, usegmt=True)},
+        )
+        watch._on_response(reply)  # type: ignore[arg-type]
+        await watch.drain()
+
+        def made(seconds: int) -> Clip:
+            created = (server_now + timedelta(seconds=seconds)).isoformat()
+            return Clip(SONG, None, 30, "u", None, created_at=created)
+
+        assert not watch._wanted(made(-12))
+        assert watch._wanted(made(5))
+
+
+async def test_the_producers_live_stream_gives_the_reply_and_the_end_of_the_turn() -> None:
+    chat = ChatStream()
+    old = 'event: run_started\ndata: {"run_id": "r0", "job_id": "j0"}\n\n'
+    chat.feed("1", old.encode())
+    with Watch(_QuietPage(), chat=chat) as watch:  # type: ignore[arg-type]
+        part = {"part_kind": "text", "content": "Çay hazır."}
+        events = [
+            ("run_started", {"run_id": "r1", "job_id": "j1"}),
+            ("part_finalized", {"run_id": "r0", "part": {**part, "content": "older"}}),
+            ("part_finalized", {"run_id": "r1", "part": part}),
+            ("run_ended", {"run_id": "r1", "outcome": "completed"}),
+        ]
+        text = "".join(
+            f"event: {name}\r\ndata: {json.dumps(data, ensure_ascii=False)}\r\n\r\n"
+            for name, data in events
+        )
+        raw = (text + ": ping\r\n\r\n").encode()
+        # Chunks split anywhere, also inside a character.
+        for start in range(0, len(raw), 7):
+            chat.feed("1", raw[start : start + 7])
+        await watch.wait(timeout_s=5, need_turn=True, settle_s=0.05)
+    assert watch.turn.texts == ["Çay hazır."]
+    assert watch.finished_jobs == {"j1"}

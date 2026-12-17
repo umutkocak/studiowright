@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from studiowright.flow.options import OptionError
+from studiowright.flow.options import OptionError, Retirement, check_retired
 
 
 class MusicModel(Enum):
@@ -22,6 +22,10 @@ class MusicModel(Enum):
             MusicModel.LYRIA_3_5: "Lyria 3.5",
             MusicModel.LYRIA_3_PRO: "Lyria 3 Pro",
         }[self]
+
+
+#: Kept like the withdrawn Flow models: refused unless STUDIOWRIGHT_ALLOW_RETIRED=1.
+RETIRED = {MusicModel.LYRIA_3_PRO: Retirement("in December 2026", "lyria-4")}
 
 
 class AudioFormat(Enum):
@@ -54,8 +58,8 @@ class VideoTemplate(Enum):
         return self.value.capitalize()
 
 
-#: Flow Music accepts 0:30-5:00 in the Duration popover.
-MIN_LENGTH_S = 30
+#: The Duration slider's range; it moves in steps of five seconds.
+MIN_LENGTH_S = 15
 MAX_LENGTH_S = 300
 _LENGTH = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,3})\s*$")
 _TIME = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,3}(?:\.\d+)?)\s*$")
@@ -75,7 +79,7 @@ def parse_length(value: str | int | None) -> int | None:
         minutes, rest = match.groups()
         seconds = int(minutes or 0) * 60 + int(rest)
     if not MIN_LENGTH_S <= seconds <= MAX_LENGTH_S:
-        raise OptionError(f"length must be between 0:30 and 5:00, got {seconds} s")
+        raise OptionError(f"length must be between 0:15 and 5:00, got {seconds} s")
     return seconds
 
 
@@ -191,6 +195,7 @@ class MusicRequest:
         if bpm is not None and not 1 <= bpm <= 999:
             raise OptionError(f"bpm must be between 1 and 999, got {bpm}")
         model_ = model if isinstance(model, MusicModel) else _member(MusicModel, model)
+        check_retired(model_, RETIRED.get(model_))
         return cls(
             sound.strip(),
             lyrics,

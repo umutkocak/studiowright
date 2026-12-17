@@ -11,6 +11,7 @@ import os
 import re
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 
 class OptionError(ValueError):
@@ -93,22 +94,22 @@ class VideoModel(Enum):
 #: page steps stay in place, so one that comes back only has to leave this table; until then
 #: they are refused before Chrome is touched. ``STUDIOWRIGHT_ALLOW_RETIRED=1`` tries anyway.
 RETIRED: dict[ImageModel | VideoModel, Retirement] = {
-    VideoModel.OMNI_FLASH: Retirement("7 December 2026", "omni-flash-1.2"),
-    VideoModel.VEO_FAST: Retirement("7 December 2026", "omni-flash-1.2 or veo-lite"),
-    VideoModel.VEO_QUALITY: Retirement("7 December 2026", "omni-flash-1.2 or veo-lite"),
+    VideoModel.OMNI_FLASH: Retirement("on 7 December 2026", "omni-flash-1.2"),
+    VideoModel.VEO_FAST: Retirement("on 7 December 2026", "omni-flash-1.2 or veo-lite"),
+    VideoModel.VEO_QUALITY: Retirement("on 7 December 2026", "omni-flash-1.2 or veo-lite"),
 }
 #: Models on their way out: still offered to some accounts, already gone for others.
 LEAVING: dict[ImageModel | VideoModel, Retirement] = {
-    ImageModel.NANO_BANANA_PRO: Retirement("22 December 2026", "nano-banana-3"),
+    ImageModel.NANO_BANANA_PRO: Retirement("on 22 December 2026", "nano-banana-3"),
 }
 ALLOW_RETIRED_ENV = "STUDIOWRIGHT_ALLOW_RETIRED"
 
 
-def _check_retired(model: ImageModel | VideoModel) -> None:
-    gone = RETIRED.get(model)
+def check_retired(model: Any, gone: Retirement | None) -> None:
+    """Refuse a withdrawn model by naming its successor."""
     if gone and os.environ.get(ALLOW_RETIRED_ENV, "").strip() not in ("1", "true", "yes"):
         raise ModelRetired(
-            f"{model.value} ({model.label}) is inactive: Flow withdrew it on {gone.on}; "
+            f"{model.value} ({model.label}) is inactive: Google withdrew it {gone.on}; "
             f"use {gone.successor}"
         )
 
@@ -210,7 +211,7 @@ class ImageOptions:
         thinking: str | None = None,
     ) -> ImageOptions:
         model_ = _parse_enum(ImageModel, model)
-        _check_retired(model_)
+        check_retired(model_, RETIRED.get(model_))
         if count not in COUNTS:
             raise OptionError(f"count must be one of {COUNTS}, got {count}")
         return cls(
@@ -242,7 +243,7 @@ class VideoOptions:
         count: int = 1,
     ) -> VideoOptions:
         model_ = _parse_enum(VideoModel, model)
-        _check_retired(model_)
+        check_retired(model_, RETIRED.get(model_))
         aspect_ = _parse_enum(Aspect, aspect)
         if aspect_ not in VIDEO_ASPECTS:
             raise OptionError(f"video aspect must be 16:9 or 9:16, got {aspect_.value}")

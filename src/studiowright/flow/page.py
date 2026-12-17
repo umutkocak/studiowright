@@ -523,9 +523,7 @@ class FlowPage:
         except Exception as exc:
             await self.page.keyboard.press("Escape")
             leaving = LEAVING.get(model)
-            hint = (
-                f"; Flow withdraws it on {leaving.on}, use {leaving.successor}" if leaving else ""
-            )
+            hint = f"; Flow withdraws it {leaving.on}, use {leaving.successor}" if leaving else ""
             raise FlowError(f"the model {label!r} is not offered on this account{hint}") from exc
         await item.first.click()
         await self.page.wait_for_timeout(200)

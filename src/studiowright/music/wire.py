@@ -30,6 +30,8 @@ class Clip:
     kind: str | None = None
     created_at: str | None = None
     lyrics: str | None = None
+    #: The operation that made it (``/audio-create-song-status/<op>``).
+    op_id: str | None = None
     complete: bool = False
 
     @property
@@ -69,6 +71,7 @@ def _clip(clip_id: str, record: dict[str, Any]) -> Clip:
         kind=record.get("op_type"),
         created_at=record.get("created_at"),
         lyrics=lyrics_value.get("text") if isinstance(lyrics_value, dict) else None,
+        op_id=record.get("op_id"),
         complete=status == "completed" and bool(record.get("wav_url") or record.get("audio_url")),
     )
 
@@ -120,10 +123,10 @@ class Turn:
             elif name == "final":
                 self.finished = True
             elif name == "part" and isinstance(data, dict) and data.get("status") == "final":
-                self._part(data.get("part") or {})
+                self.add(data.get("part") or {})
             elif name in ("message", "suggestion") and isinstance(data, dict):
                 for part in data.get("parts") or []:
-                    self._part(part, suggestion=name == "suggestion")
+                    self.add(part, suggestion=name == "suggestion")
 
     def merge_messages(self, messages: list[dict[str, Any]], *, since: float | None = None) -> None:
         """Merge conversation history messages (from ``/mono/conversations/<id>``)."""
@@ -144,9 +147,9 @@ class Turn:
                     continue
             for part in parts:
                 if isinstance(part, dict):
-                    self._part(part)
+                    self.add(part)
 
-    def _part(self, part: dict[str, Any], suggestion: bool = False) -> None:
+    def add(self, part: dict[str, Any], suggestion: bool = False) -> None:
         kind = part.get("part_kind")
         if kind == "text" and not suggestion:
             content = (part.get("content") or "").strip()

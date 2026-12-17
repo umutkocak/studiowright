@@ -43,6 +43,7 @@ from studiowright.images import stage_for_upload
 from studiowright.music.options import (
     AudioFormat,
     ChatRequest,
+    Cover,
     EditRequest,
     MusicJob,
     MusicRequest,
@@ -831,6 +832,24 @@ class Studio:
         return songs
 
     @staticmethod
+    async def _song_details(
+        music: MusicPage, songs: list[dict[str, Any]], title: str | None, cover: Cover | None
+    ) -> dict[str, Any]:
+        """Title and cover art, which Flow Music takes only once a song is made. The audio is
+        saved by then, so a failure here becomes a note."""
+        if not title and cover is None:
+            return {}
+        notes = []
+        for song in songs:
+            try:
+                await music.edit_details(song["id"], title, cover)
+                song["title"] = title or song["title"]
+            except (FlowError, PlaywrightError) as exc:
+                reason = str(exc).splitlines()[0]
+                notes.append(f"the title or cover of {song['id']} was not set: {reason}")
+        return {"notes": notes} if notes else {}
+
+    @staticmethod
     def _song_result(music: MusicPage, songs: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "files": [s["file"] for s in songs],
@@ -869,7 +888,6 @@ class Studio:
                     and c.complete
                     and c.created is not None
                     and c.created.timestamp() >= submitted - 30
-                    and (not request.title or c.title == request.title)
                 ]
                 if not clips:
                     raise
@@ -877,7 +895,8 @@ class Studio:
             songs = await self._save_songs(
                 music, clips, request.audio_format, request.out_dir, job_id
             )
-            return self._song_result(music, songs)
+            notes = await self._song_details(music, songs, request.title, request.cover)
+            return {**self._song_result(music, songs), **notes}
 
         params = {
             "sound": request.sound,
@@ -908,7 +927,13 @@ class Studio:
             songs = await self._save_songs(
                 music, watch.ready_clips(), request.audio_format, request.out_dir, job_id
             )
-            return {"source": clip_id, "region": region, **self._song_result(music, songs)}
+            notes = await self._song_details(music, songs, request.title, request.cover)
+            return {
+                "source": clip_id,
+                "region": region,
+                **self._song_result(music, songs),
+                **notes,
+            }
 
         params = {
             "song": request.song,

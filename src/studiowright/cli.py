@@ -597,6 +597,8 @@ def _emit_music(result: dict[str, Any], as_json: bool) -> None:
     if not result.get("songs"):
         for path in result.get("files", []):
             click.echo(path)
+    for note in result.get("notes") or []:
+        click.echo(f"note: {note}", err=True)
     if result.get("song"):
         click.echo(f"{result['song']}  {result.get('url', '')}")
     if result.get("session"):
@@ -625,12 +627,12 @@ def music() -> None:
 @click.argument("sound")
 @_lyrics_options
 @click.option("--bpm", type=int, help="Tempo; default: Flow decides.")
-@click.option("--length", help="Length, 1:00-3:00 (e.g. 1:30 or 90); default: Flow decides.")
+@click.option("--length", help="Length, 0:15-5:00 in steps of 5 s; default: Flow decides.")
 @click.option("--seed", type=int, help="Seed for repeatable results.")
 @click.option(
     "--model",
     type=click.Choice([m.value for m in MusicModel]),
-    default=MusicModel.LYRIA_3_5.value,
+    default=MusicRequest.model.value,
     show_default=True,
 )
 @click.option("--title", help="Song title.")

@@ -14,10 +14,11 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-from playwright.async_api import Page, Request, Response
+from playwright.async_api import Locator, Page, Request, Response
 
 from studiowright.browser import ChromeSession, capture_download, ensure_rendering
 from studiowright.flow.page import FlowError
@@ -32,6 +33,7 @@ from studiowright.music.options import (
     format_time,
     parse_time,
 )
+from studiowright.music.stream import ChatStream
 from studiowright.music.wire import UPLOAD_PENDING, Clip, Turn, clips_in, sse_events, upload_state
 
 log = logging.getLogger("studiowright.music")
@@ -41,14 +43,7 @@ SESSION_URL = f"{ROOT}/session"
 LIBRARY_URL = f"{ROOT}/library/my-songs"
 
 SIGNED_IN = "a[href='/library/my-songs']"
-COMPOSE_TOGGLE = "button[aria-label='Toggle compose panel']"
-LYRICS = "textarea[aria-label='Lyrics']"
-SOUND = "textarea[aria-label='Sound description']"
-INSTRUCTION = "textarea[aria-label='Instruction']"
 INSTRUMENTAL = "button[aria-label='Toggle instrumental mode']"
-ADVANCED = "button[aria-label='Toggle advanced sound mode']"
-SECTION = "button[aria-label='Expand {name} section']"
-TITLE = "xpath=//*[normalize-space(text())='Details']/following::textarea[1]"
 #: A song page's own "..." menu; the player bar's menu sits outside <main>.
 SONG_MENU = "main button[aria-haspopup='menu']"
 CHAT_BOX = "textarea[aria-label='Chat message']"
@@ -57,18 +52,9 @@ AUDIO_INPUT = "input[type='file'][accept^='audio']"
 IMAGE_INPUT = "input[type='file'][accept='image/*']"
 POPOVER = "[data-radix-popper-content-wrapper]"
 DIALOG = "[role='dialog']"
-
-#: The Details section's cover preview (next to "Prompt image") once loaded, else null.
-COVER_LOADED_JS = r"""
-() => {
-  const button = [...document.querySelectorAll('button')]
-    .find((b) => (b.innerText || '').trim() === 'Prompt image');
-  let box = button;
-  for (let i = 0; i < 5 && box; i++) box = box.parentElement;
-  const image = box && box.querySelector('img');
-  return image && image.complete && image.naturalWidth > 0 ? image.src : null;
-}
-"""
+#: The song page's "Edit details" dialog.
+SONG_NAME = "input[placeholder='Song name'], input[aria-label='Song name']"
+COVER_INPUT = "input[type='file'][accept^='image']"
 
 #: Song kinds (``op_type``) each action makes.
 SONG_KINDS = {"audio__create_song", "create_song", "lyria__generate_song"}
@@ -81,8 +67,10 @@ EDIT_KINDS = {
 }
 TRIM_KINDS = {"audio__apply_effect", "audio__trim_song", "trim_song"}
 STEM_KINDS = {"audio__split_stems", "split_stems"}
-#: Allowed difference between this computer's clock and Flow Music's.
+#: Allowed difference between this computer's clock and Flow Music's while it is unknown, and
+#: once a reply's date has told it. A wide gap would take the previous job's song for a new one.
 CLOCK_SKEW_S = 30
+CLOCK_SLACK_S = 3
 #: How long results may lag behind Flow Music's own "done".
 RESULT_GRACE_S = 180
 
@@ -113,10 +101,6 @@ _FAIL_PATHS = (
 )
 
 
-def _input_after(label: str) -> str:
-    return f"xpath=//*[normalize-space(text())='{label}']/following::input[1]"
-
-
 class NotStarted(FlowError):
     """The action sent nothing to Flow Music, so nothing was spent; it is safe to retry."""
 
@@ -125,9 +109,17 @@ class Watch:
     """Collects the page's own /__api replies while one action runs."""
 
     def __init__(
-        self, page: Page, known: set[str] | None = None, kinds: set[str] | None = None
+        self,
+        page: Page,
+        known: set[str] | None = None,
+        kinds: set[str] | None = None,
+        chat: ChatStream | None = None,
     ) -> None:
         self.page = page
+        #: The Producer's live answers; only events after this moment belong to the action.
+        self.chat = chat
+        self._heard = len(chat.events) if chat else 0
+        self._runs: dict[str, str] = {}
         self.known = set(known or ())
         #: Only songs of these kinds (``op_type``) count as results; None takes any kind.
         self.kinds = kinds
@@ -147,6 +139,8 @@ class Watch:
         self.others: dict[str, str | None] = {}
         #: Work-starting requests the page sent (see ``_SUBMIT_PATHS``).
         self.submitted = 0
+        #: Flow Music's clock minus this computer's, once a reply has told it.
+        self.clock_ahead_s: float | None = None
         self._seen = 0
 
     def __enter__(self) -> Watch:
@@ -166,15 +160,20 @@ class Watch:
 
     def _on_response(self, response: Response) -> None:
         if "/__api/" in response.url:
+            if self.clock_ahead_s is None:
+                with contextlib.suppress(Exception):
+                    server = parsedate_to_datetime(response.headers["date"]).timestamp()
+                    self.clock_ahead_s = server - time.time()
             self.tasks.append(asyncio.ensure_future(self._read(response)))
 
     async def _read(self, response: Response) -> None:
+        if "/mono/conversations/" in response.url and "/stream" in response.url:
+            return  # never ends; see ChatStream
         try:
             text = await response.text()
         except Exception:
             return
-        path = response.url.split("/__api", 1)[1]
-        self.bodies.append((path, response.status, text))
+        self.bodies.append((response.url.split("/__api", 1)[1], response.status, text))
         self.changed.set()
 
     def _wanted(self, clip: Clip) -> bool:
@@ -185,11 +184,17 @@ class Watch:
         if self.kinds is not None and clip.kind not in self.kinds:
             return False
         created = clip.created
-        return created is None or created.timestamp() >= self.started - CLOCK_SKEW_S
+        return created is None or created.timestamp() >= self._since()
+
+    def _since(self) -> float:
+        """When the action began, by Flow Music's clock."""
+        if self.clock_ahead_s is None:
+            return self.started - CLOCK_SKEW_S
+        return self.started + self.clock_ahead_s - CLOCK_SLACK_S
 
     def digest(self) -> bool:
         """Read new replies; True when something relevant arrived."""
-        relevant = False
+        relevant = self._listen()
         for full_path, status, text in self.bodies[self._seen :]:
             self._seen += 1
             path = full_path.split("?")[0]
@@ -215,11 +220,10 @@ class Watch:
             elif _MONO_CONV_RE.match(path) and isinstance(data, dict):
                 if (self.mono_jobs or self.submitted) and ("since=" in full_path or self.mono_jobs):
                     self.turn.conversation_id = data.get("id") or self.turn.conversation_id
-                    self.turn.merge_messages(
-                        data.get("messages") or [], since=self.started - CLOCK_SKEW_S
-                    )
-                    self.finished_jobs.update(self.mono_jobs)
-                    self.turn.finished = True
+                    self.turn.merge_messages(data.get("messages") or [], since=self._since())
+                    if not self._runs:  # without the live stream, this is the sign of the end
+                        self.finished_jobs.update(self.mono_jobs)
+                        self.turn.finished = True
                     relevant = True
             elif path.startswith("/messages/") and path.endswith("/stream"):
                 job = path.split("/")[2]
@@ -260,6 +264,32 @@ class Watch:
                 relevant = True
         return relevant
 
+    def _listen(self) -> bool:
+        """Take in the chat's new events: which run does which job, its parts and its end."""
+        if self.chat is None:
+            return False
+        relevant = False
+        while self._heard < len(self.chat.events):
+            name, data = self.chat.events[self._heard]
+            self._heard += 1
+            if not isinstance(data, dict):
+                continue
+            if name == "run_started" and data.get("run_id") and data.get("job_id"):
+                self._runs[data["run_id"]] = data["job_id"]
+                self.jobs.add(data["job_id"])
+                relevant = True
+            elif name == "part_finalized" and data.get("run_id") in self._runs:
+                self.turn.add(data.get("part") or {})
+                relevant = True
+            elif name == "run_ended" and data.get("run_id") in self._runs:
+                outcome = data.get("outcome")
+                if outcome in ("failed", "error"):
+                    raise FlowError(f"the Producer's turn ended with {outcome!r}")
+                self.finished_jobs.add(self._runs[data["run_id"]])
+                self.turn.finished = True
+                relevant = True
+        return relevant
+
     def ready_clips(self) -> list[Clip]:
         return [c for c in self.clips.values() if c.complete]
 
@@ -292,7 +322,11 @@ class Watch:
             turn_done = self.jobs <= self.finished_jobs and (
                 not need_turn or bool(self.finished_jobs)
             )
-            ops_done = all(o.get("status") == "complete" for o in self.ops.values())
+            # The page can stop asking about a song's status once it has the song itself.
+            made = {c.op_id for c in self.ready_clips()}
+            ops_done = all(
+                op in made or o.get("status") == "complete" for op, o in self.ops.items()
+            )
             clips_done = len(self.ready_clips()) >= min_clips and all(
                 c.complete for c in self.clips.values()
             )
@@ -325,6 +359,7 @@ class MusicPage:
     def __init__(self, page: Page, session: ChromeSession) -> None:
         self.page = page
         self.session = session
+        self.chat_stream = ChatStream()
         self.credits_remaining: float | None = None
         self.plan: str | None = None
 
@@ -333,6 +368,7 @@ class MusicPage:
     async def open(cls, session: ChromeSession, url: str = SESSION_URL) -> MusicPage:
         music = cls(await session.page_for(ROOT), session)
         await ensure_rendering(session, music.page)
+        await music.chat_stream.attach(music.page)
         await music.goto(url, read_billing=True)
         return music
 
@@ -432,11 +468,6 @@ class MusicPage:
         switch = self.page.locator(selector)
         if (await switch.get_attribute("aria-checked") == "true") != on:
             await switch.click()
-
-    async def _expand(self, name: str) -> None:
-        button = self.page.locator(SECTION.format(name=name))
-        if await button.count() and await button.first.get_attribute("aria-expanded") == "false":
-            await button.first.click()
 
     async def _close_dialog(self, dialog: Any) -> None:
         done = dialog.locator(
@@ -553,76 +584,44 @@ class MusicPage:
             await dialog.locator("textarea").first.fill(request.lyrics or "")
         await self._close_dialog(dialog)
 
-        # Optional title / cover
-        if request.title:
-            await page.locator(CHAT_BOX).fill(f"Title: {request.title}")
         send = page.locator("button[aria-label='Send message']").first
         if not await send.count() or not await send.is_enabled():
             await page.locator(CHAT_BOX).fill("Create this song.")
         log.info("style & lyrics filled (instrumental=%s)", request.instrumental)
 
-    async def _details(self, title: str | None, cover: Cover | None) -> None:
-        await self._expand("Details")
-        if title is not None:
-            await self.page.locator(TITLE).fill(title)
+    async def edit_details(
+        self, clip_id: str, title: str | None = None, cover: Cover | None = None
+    ) -> None:
+        """Set a finished song's title and cover art in its "Edit details" dialog."""
+        await self.goto_song(clip_id)
+        await self.song_menu("Edit details")
+        dialog = self.page.locator(DIALOG).filter(has=self.page.locator(SONG_NAME)).last
+        await dialog.wait_for(state="visible", timeout=8_000)
+        if title:
+            await dialog.locator(SONG_NAME).fill(title)
         if cover is not None:
-            await self._cover(cover)
+            await self._cover(dialog, cover)
+        await dialog.locator("button[aria-label='Save']").click()
+        await dialog.wait_for(state="hidden", timeout=30_000)
+        log.info("details of %s saved", clip_id)
 
-    async def _cover(self, cover: Cover) -> None:
-        page = self.page
-        before = await page.evaluate(COVER_LOADED_JS)
+    async def _cover(self, dialog: Locator, cover: Cover, timeout_s: float = 120) -> None:
+        art = dialog.locator("img").first
+        before = await art.get_attribute("src")
         if cover.image is not None:
-            try:
-                async with page.expect_file_chooser(timeout=8_000) as chooser:
-                    await page.get_by_role("button", name="Upload image").click()
-                await (await chooser.value).set_files(str(cover.image))
-            except Exception:
-                await page.locator(IMAGE_INPUT).last.set_input_files(str(cover.image))
-            await self._cover_preview(before)
-            log.info("cover art uploaded")
-            return
-        await page.get_by_role("button", name="Prompt image").click()
-        popover = page.locator(POPOVER).last
-        await popover.locator("input, textarea").first.fill(cover.prompt or "")
-        # The popover closes at once; the image is drawn in the background (~15 s).
-        await popover.get_by_role("button", name="Generate").click()
-        await self._cover_preview(before)
-        log.info("cover art drawn from a prompt")
-
-    async def _cover_preview(self, before: str | None, timeout_s: float = 120) -> None:
-        """Wait until the Details section shows the new cover image, fully loaded, so the
-        song is not submitted with the default art."""
+            await dialog.locator(COVER_INPUT).first.set_input_files(str(cover.image))
+        else:
+            await dialog.get_by_role("button", name="Generate").first.click()
+            wish = dialog.locator("textarea[placeholder^='Describe']").first
+            await wish.fill(cover.prompt or "")
+            await dialog.get_by_role("button", name="Generate").last.click()
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            shown = await self.page.evaluate(COVER_LOADED_JS)
-            if shown and shown != before:
+            loaded = await art.evaluate("i => i.complete && i.naturalWidth > 0 ? i.src : null")
+            if loaded and loaded != before:
                 return
             await asyncio.sleep(0.5)
         raise FlowError(f"the cover art did not appear within {timeout_s:.0f} s")
-
-    async def _panel_settings(self, values: list[str]) -> None:
-        settings = self.page.locator("button[aria-haspopup='dialog']").filter(
-            has_text=re.compile(r"^\s*settings\s*$", re.I)
-        )
-        await settings.first.click()
-        popover = self.page.locator(POPOVER).last
-        inputs = popover.locator("input")
-        await inputs.first.wait_for(state="visible", timeout=5_000)
-        for index, value in enumerate(values):
-            if not value:
-                continue
-            field = inputs.nth(index)
-            await field.fill(value)
-            await field.press("Enter")
-        await self.page.keyboard.press("Escape")
-
-    async def _edit_lyrics(self, lyrics: str) -> None:
-        await self.page.get_by_role("button", name="Edit Lyrics").click()
-        dialog = self.page.locator(DIALOG).last
-        editor = dialog.locator("textarea, [contenteditable='true']").last
-        await editor.wait_for(state="visible", timeout=5_000)
-        await editor.fill(lyrics)
-        await dialog.get_by_role("button", name="Done").click()
 
     async def _dismiss_editor_tip(self) -> None:
         got_it = self.page.get_by_role("button", name="Got it")
@@ -640,10 +639,10 @@ class MusicPage:
             await self._dismiss_editor_tip()
             await self.page.get_by_role("button", name="Extend").first.click()
             await self.page.wait_for_timeout(250)
-            if request.start_s is not None or request.end_s is not None:
-                start_label = format_time(request.start_s or 0)
-                end_label = format_time(request.end_s) if request.end_s else "end"
-                notes.append(f"Extend range: {start_label}-{end_label}")
+            if request.start_s is not None:
+                notes.append(f"Start the extension at {format_time(request.start_s)}.")
+            if request.end_s is not None:
+                notes.append(f"The extended song ends at {format_time(request.end_s)}.")
             if request.prompt:
                 notes.append(request.prompt)
         elif request.mode is EditMode.COVER:
@@ -663,8 +662,6 @@ class MusicPage:
             notes.append(f"Lyrics:\n{request.lyrics}")
         if request.seed is not None:
             notes.append(f"Seed: {request.seed}")
-        if request.title:
-            notes.append(f"Title: {request.title}")
         if notes:
             await self.page.locator(CHAT_BOX).fill("\n".join(notes))
         log.info("%s prepared for %s", request.mode.value, clip_id)
@@ -689,7 +686,7 @@ class MusicPage:
         """Run ``trigger`` and wait for its results. A trigger that sends nothing within
         ``START_GRACE_S`` spent nothing; with ``press_again`` it is run once more."""
         for attempt in (1, 2):
-            with Watch(self.page, known, kinds) as watch:
+            with Watch(self.page, known, kinds, self.chat_stream) as watch:
                 await trigger()
                 try:
                     await watch.wait(
@@ -722,12 +719,24 @@ class MusicPage:
                 if time.monotonic() > deadline:
                     raise FlowError("the Send button stayed disabled")
                 await asyncio.sleep(0.25)
-            await send.click()
+            await self._send(send)
             log.info("music generation submitted")
 
         return await self._run(
             press, known=known, kinds=kinds, timeout_s=timeout_s, press_again=True
         )
+
+    async def _send(self, send: Locator) -> None:
+        """Press Send. Right after a page change the press can be lost: the message then stays
+        in the box (a sent one leaves it at once), so press again."""
+        box = self.page.locator(CHAT_BOX).first
+        text = await box.input_value()
+        await send.click()
+        if text:
+            await self.page.wait_for_timeout(3000)
+            if await box.input_value() == text and await send.is_enabled():
+                log.info("the message is still in the box; pressing Send again")
+                await send.click()
 
     async def variation(self, clip_id: str) -> Watch:
         await self.goto_song(clip_id)
@@ -739,33 +748,30 @@ class MusicPage:
             lambda: btn.click(), known={clip_id}, kinds=SONG_KINDS, need_turn=False
         )
 
-    async def _set_trim_slider(self, slider: Any, target_s: float) -> None:
-        vmin = float(await slider.get_attribute("aria-valuemin") or 0)
-        vmax = float(await slider.get_attribute("aria-valuemax") or 0)
-        if vmax <= vmin:
-            raise FlowError("trim slider has an invalid range")
-        ratio = max(0.0, min(1.0, (target_s - vmin) / (vmax - vmin)))
-        track_box = await slider.locator("..").bounding_box()
-        handle_box = await slider.bounding_box()
-        if track_box and handle_box:
-            hx = handle_box["x"] + handle_box["width"] / 2
-            hy = handle_box["y"] + handle_box["height"] / 2
-            tx = track_box["x"] + track_box["width"] * ratio
-            await self.page.mouse.move(hx, hy)
-            await self.page.mouse.down()
-            await self.page.mouse.move(tx, hy, steps=10)
-            await self.page.mouse.up()
+    async def _set_trim_slider(self, slider: Locator, target_s: float) -> None:
+        """Drag a trim handle to ``target_s``. The arrow keys move it by a fiftieth of the
+        song, so the drag is repeated with its own error taken off instead."""
+        low = float(await slider.get_attribute("aria-valuemin") or 0)
+        high = float(await slider.get_attribute("aria-valuemax") or 0)
+        track = await slider.locator("..").bounding_box()
+        if high <= low or track is None:
+            raise FlowError("the trim slider has no readable range")
+        aim = target_s = max(low, min(high, target_s))
+        mouse = self.page.mouse
+        for _ in range(4):
+            error = float(await slider.get_attribute("aria-valuenow") or 0) - target_s
+            if abs(error) <= 0.1:
+                return
+            handle = await slider.bounding_box()
+            if handle is None:
+                break
+            y = handle["y"] + handle["height"] / 2
+            await mouse.move(handle["x"] + handle["width"] / 2, y)
+            await mouse.down()
+            await mouse.move(track["x"] + track["width"] * (aim - low) / (high - low), y, steps=10)
+            await mouse.up()
             await self.page.wait_for_timeout(150)
-        await slider.focus()
-        for _ in range(30):
-            now = float(await slider.get_attribute("aria-valuenow") or 0)
-            if abs(now - target_s) <= 0.6:
-                break
-            await slider.press("ArrowRight" if now < target_s else "ArrowLeft")
-            await self.page.wait_for_timeout(50)
-            after = float(await slider.get_attribute("aria-valuenow") or 0)
-            if after == now:
-                break
+            aim -= float(await slider.get_attribute("aria-valuenow") or 0) - target_s
 
     async def trim(self, clip_id: str, start: str, end: str) -> Watch:
         await self.goto_song(clip_id)
@@ -915,7 +921,7 @@ class MusicPage:
             await asyncio.sleep(0.5)
 
         async def press() -> None:
-            await send.click()
+            await self._send(send)
             log.info("message sent to the Producer")
 
         return await self._run(
