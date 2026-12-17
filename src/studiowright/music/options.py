@@ -11,12 +11,17 @@ from studiowright.flow.options import OptionError
 
 
 class MusicModel(Enum):
+    LYRIA_4 = "lyria-4"
     LYRIA_3_5 = "lyria-3.5"
     LYRIA_3_PRO = "lyria-3-pro"
 
     @property
     def label(self) -> str:
-        return {MusicModel.LYRIA_3_5: "Lyria 3.5", MusicModel.LYRIA_3_PRO: "Lyria 3 Pro"}[self]
+        return {
+            MusicModel.LYRIA_4: "Lyria 4",
+            MusicModel.LYRIA_3_5: "Lyria 3.5",
+            MusicModel.LYRIA_3_PRO: "Lyria 3 Pro",
+        }[self]
 
 
 class AudioFormat(Enum):
@@ -49,9 +54,9 @@ class VideoTemplate(Enum):
         return self.value.capitalize()
 
 
-#: The panel rounds anything shorter up to one minute.
-MIN_LENGTH_S = 60
-MAX_LENGTH_S = 180
+#: Flow Music accepts 0:30-5:00 in the Duration popover.
+MIN_LENGTH_S = 30
+MAX_LENGTH_S = 300
 _LENGTH = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,3})\s*$")
 _TIME = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,3}(?:\.\d+)?)\s*$")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -70,7 +75,7 @@ def parse_length(value: str | int | None) -> int | None:
         minutes, rest = match.groups()
         seconds = int(minutes or 0) * 60 + int(rest)
     if not MIN_LENGTH_S <= seconds <= MAX_LENGTH_S:
-        raise OptionError(f"length must be between 1:00 and 3:00, got {seconds} s")
+        raise OptionError(f"length must be between 0:30 and 5:00, got {seconds} s")
     return seconds
 
 
@@ -155,7 +160,7 @@ class MusicRequest:
     bpm: int | None = None
     length_s: int | None = None
     seed: int | None = None
-    model: MusicModel = MusicModel.LYRIA_3_5
+    model: MusicModel = MusicModel.LYRIA_4
     title: str | None = None
     audio_format: AudioFormat = AudioFormat.WAV
     out_dir: Path | None = None
@@ -174,7 +179,7 @@ class MusicRequest:
         bpm: int | None = None,
         length: str | int | None = None,
         seed: int | None = None,
-        model: MusicModel | str = MusicModel.LYRIA_3_5,
+        model: MusicModel | str = MusicModel.LYRIA_4,
         title: str | None = None,
         audio_format: AudioFormat | str = AudioFormat.WAV,
         out_dir: Path | None = None,

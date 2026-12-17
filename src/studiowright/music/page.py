@@ -30,6 +30,7 @@ from studiowright.music.options import (
     VideoTemplate,
     format_length,
     format_time,
+    parse_time,
 )
 from studiowright.music.wire import UPLOAD_PENDING, Clip, Turn, clips_in, sse_events, upload_state
 
@@ -70,23 +71,46 @@ COVER_LOADED_JS = r"""
 """
 
 #: Song kinds (``op_type``) each action makes.
-SONG_KINDS = {"audio__create_song"}
-EDIT_KINDS = {"audio__render_edit", "audio__create_song"}
-TRIM_KINDS = {"audio__apply_effect"}
-STEM_KINDS = {"audio__split_stems"}
+SONG_KINDS = {"audio__create_song", "create_song", "lyria__generate_song"}
+EDIT_KINDS = {
+    "audio__render_edit",
+    "audio__create_song",
+    "create_song",
+    "lyria__generate_song",
+    "lyria__edit_song",
+}
+TRIM_KINDS = {"audio__apply_effect", "audio__trim_song", "trim_song"}
+STEM_KINDS = {"audio__split_stems", "split_stems"}
 #: Allowed difference between this computer's clock and Flow Music's.
 CLOCK_SKEW_S = 30
 #: How long results may lag behind Flow Music's own "done".
 RESULT_GRACE_S = 180
 
 #: Requests that start work on Flow Music's side (and may spend credits).
-_SUBMIT_PATHS = ("/producer/tool-call", "/conversation", "/producer/upload-audio")
+_SUBMIT_PATHS = (
+    "/producer/tool-call",
+    "/conversation",
+    "/producer/upload-audio",
+    "/mono/conversation",
+    "/mono/conversation/sends",
+    "/mono/tool-call",
+)
+_MONO_CONV_RE = re.compile(r"^/mono/conversations/[0-9a-f-]+$")
 #: How long a pressed button may go without starting anything before it counts as not
 #: pressed (seen once: a session opened, nothing was sent, nothing was spent).
 START_GRACE_S = 45
 
 #: Replies whose failure means the action failed.
-_FAIL_PATHS = ("/producer", "/audio-create", "/conversation", "/video", "/download")
+_FAIL_PATHS = (
+    "/producer",
+    "/audio-create",
+    "/conversation",
+    "/video",
+    "/download",
+    "/mono/conversation",
+    "/mono/tool-call",
+    "/mono/library",
+)
 
 
 def _input_after(label: str) -> str:
@@ -114,6 +138,7 @@ class Watch:
         self.ops: dict[str, dict[str, Any]] = {}
         self.clips: dict[str, Clip] = {}
         self.jobs: set[str] = set()
+        self.mono_jobs: set[str] = set()
         self.finished_jobs: set[str] = set()
         self.turn = Turn()
         self.uploads: dict[str, tuple[str, str | None]] = {}
@@ -136,7 +161,7 @@ class Watch:
     def _on_request(self, request: Request) -> None:
         if request.method == "POST" and "/__api/" in request.url:
             path = request.url.split("/__api", 1)[1].split("?")[0]
-            if path in _SUBMIT_PATHS:
+            if path in _SUBMIT_PATHS or path.endswith("/trim"):
                 self.submitted += 1
 
     def _on_response(self, response: Response) -> None:
@@ -173,9 +198,28 @@ class Watch:
             data: Any = None
             with contextlib.suppress(ValueError):
                 data = json.loads(text)
-            if path in ("/producer/tool-call", "/conversation") and isinstance(data, dict):
+            if path in (
+                "/producer/tool-call",
+                "/conversation",
+                "/mono/conversation",
+                "/mono/conversation/sends",
+                "/mono/tool-call",
+            ) and isinstance(data, dict):
                 if data.get("job_id"):
                     self.jobs.add(data["job_id"])
+                    if path.startswith("/mono/"):
+                        self.mono_jobs.add(data["job_id"])
+                    relevant = True
+                if data.get("conversation_id"):
+                    self.turn.conversation_id = data["conversation_id"]
+            elif _MONO_CONV_RE.match(path) and isinstance(data, dict):
+                if (self.mono_jobs or self.submitted) and ("since=" in full_path or self.mono_jobs):
+                    self.turn.conversation_id = data.get("id") or self.turn.conversation_id
+                    self.turn.merge_messages(
+                        data.get("messages") or [], since=self.started - CLOCK_SKEW_S
+                    )
+                    self.finished_jobs.update(self.mono_jobs)
+                    self.turn.finished = True
                     relevant = True
             elif path.startswith("/messages/") and path.endswith("/stream"):
                 job = path.split("/")[2]
@@ -195,6 +239,10 @@ class Watch:
                 relevant = True
             elif path.startswith("/clips/auth-user") and isinstance(data, dict):
                 self.library = clips_in(data)
+                for clip in self.library:
+                    if clip.created is not None and self._wanted(clip):
+                        self.clips[clip.clip_id] = clip
+                        relevant = True
             elif path == "/clips" and isinstance(data, dict):
                 for clip in clips_in(data):
                     if self._wanted(clip):
@@ -253,7 +301,7 @@ class Watch:
                 # Flow Music says it is done, yet the expected songs have not shown up.
                 finished_at = finished_at or time.monotonic()
                 if time.monotonic() - finished_at > RESULT_GRACE_S:
-                    seen = sorted(set(self.others.values()) - {None}) or ["none"]
+                    seen = sorted(v for v in self.others.values() if v) or ["none"]
                     raise FlowError(
                         f"Flow Music finished, but no new song of kind {sorted(self.kinds or [])}"
                         f" arrived (new kinds seen: {', '.join(map(str, seen))})"
@@ -341,8 +389,10 @@ class MusicPage:
         await self.page.locator(SONG_MENU).first.click()
         for index, name in enumerate(path):
             item = self.page.get_by_role("menuitem", name=name, exact=True)
-            await item.wait_for(state="visible", timeout=8_000)
-            await item.focus()
+            if not await item.count():
+                item = self.page.get_by_role("menuitem").filter(has_text=name)
+            await item.first.wait_for(state="visible", timeout=8_000)
+            await item.first.focus()
             await self.page.keyboard.press("ArrowRight" if index < len(path) - 1 else "Enter")
             await self.page.wait_for_timeout(250)
 
@@ -388,38 +438,128 @@ class MusicPage:
         if await button.count() and await button.first.get_attribute("aria-expanded") == "false":
             await button.first.click()
 
+    async def _close_dialog(self, dialog: Any) -> None:
+        done = dialog.locator(
+            "button[data-sheet-primary-action], "
+            "button[aria-label='Done'], "
+            "button[aria-label='Close']"
+        ).first
+        if await done.count() and await done.is_visible():
+            await done.click()
+        else:
+            await self.page.keyboard.press("Escape")
+        with contextlib.suppress(Exception):
+            await dialog.wait_for(state="hidden", timeout=4_000)
+
     async def compose(self, request: MusicRequest) -> None:
         page = self.page
-        sound = page.locator(SOUND)
-        if not await sound.is_visible():
-            await page.locator(COMPOSE_TOGGLE).click()
-        await sound.wait_for(state="visible", timeout=10_000)
+        await page.locator(ATTACH).first.wait_for(state="visible", timeout=15_000)
+
+        for label in ("Remove style", "Remove lyrics"):
+            remove = page.locator(f"button[aria-label='{label}']").first
+            if await remove.count() and await remove.is_visible():
+                await remove.click()
+                await page.wait_for_timeout(150)
+
+        # 1. Style dialog (+ -> Style)
+        await page.locator(ATTACH).first.click()
+        await page.get_by_role("menuitem", name="Style").first.click()
+        dialog = page.locator(DIALOG).last
+        await dialog.wait_for(state="visible", timeout=8_000)
+        style_box = dialog.locator("textarea").first
+        if (await style_box.input_value()).strip():
+            more = dialog.locator("button[aria-label='More style options']").first
+            if await more.count():
+                await more.click()
+                reset_btn = page.locator(POPOVER).last.get_by_text("Reset", exact=True).first
+                if await reset_btn.count():
+                    await reset_btn.click()
+                    await page.wait_for_timeout(150)
+        await style_box.fill(request.sound)
+
+        # Model selection
+        model_btn = (
+            dialog.locator("button[aria-haspopup='dialog']")
+            .filter(has_text=re.compile(r"Lyria", re.I))
+            .first
+        )
+        if await model_btn.count() and request.model.label not in await model_btn.inner_text():
+            await model_btn.click()
+            pop = page.locator(POPOVER).last
+            choice = pop.locator("button, [role='menuitem'], [role='option']").filter(
+                has_text=request.model.label
+            )
+            if not await choice.count():
+                await page.keyboard.press("Escape")
+                await self._close_dialog(dialog)
+                raise FlowError(f"the model {request.model.label!r} is not offered on Flow Music")
+            await choice.first.click()
+            await page.wait_for_timeout(150)
+
+        # BPM
+        if request.bpm is not None:
+            await (
+                dialog.locator("button[aria-haspopup='dialog']")
+                .filter(has_text="BPM")
+                .first.click()
+            )
+            pop = page.locator(POPOVER).last
+            bpm_input = pop.locator("input[type='text'], input[placeholder='Auto']").first
+            await bpm_input.wait_for(state="visible", timeout=5_000)
+            await bpm_input.fill(str(request.bpm))
+            await bpm_input.press("Enter")
+            await page.wait_for_timeout(150)
+            if await pop.is_visible():
+                await page.keyboard.press("Escape")
+
+        # Duration (0:30-5:00)
+        if request.length_s is not None:
+            await (
+                dialog.locator("button[aria-haspopup='dialog']")
+                .filter(has_text="Duration")
+                .first.click()
+            )
+            pop = page.locator(POPOVER).last
+            await pop.wait_for(state="visible", timeout=5_000)
+            preset = pop.get_by_role("button", name=format_length(request.length_s), exact=True)
+            if await preset.count():
+                await preset.first.click()
+            else:
+                slider = pop.locator("input[type='range'][aria-label='Song length']").first
+                await slider.focus()
+                for _ in range(60):
+                    cur = int(float(await slider.input_value()))
+                    if abs(cur - request.length_s) <= 2:
+                        break
+                    await slider.press("ArrowRight" if cur < request.length_s else "ArrowLeft")
+                    await page.wait_for_timeout(40)
+            await page.wait_for_timeout(150)
+            if await pop.is_visible():
+                await page.keyboard.press("Escape")
+
+        # Seed
+        if request.seed is not None:
+            await dialog.locator("input[aria-label='Seed']").first.fill(str(request.seed))
+
+        await self._close_dialog(dialog)
+
+        # 2. Lyrics dialog (+ -> Lyrics)
+        await page.locator(ATTACH).first.click()
+        await page.get_by_role("menuitem", name="Lyrics").first.click()
+        dialog = page.locator(DIALOG).last
+        await dialog.wait_for(state="visible", timeout=8_000)
         await self._switch(INSTRUMENTAL, request.instrumental)
         if not request.instrumental:
-            await page.locator(LYRICS).fill(request.lyrics or "")
-        await sound.fill(request.sound)
-        await self._switch(ADVANCED, True)
-        await page.locator(_input_after("BPM")).fill(str(request.bpm) if request.bpm else "")
-        length = page.locator(_input_after("Length"))
-        await length.fill(format_length(request.length_s) if request.length_s else "")
-        await length.press("Tab")
-        await page.locator(_input_after("Seed")).fill(
-            str(request.seed) if request.seed is not None else ""
-        )
-        model = page.get_by_role("button", name=request.model.label)
-        if not await model.count():
-            for other in ("Lyria 3.5", "Lyria 3 Pro"):
-                button = page.get_by_role("button", name=other)
-                if await button.count():
-                    await button.first.click()
-                    await (
-                        page.get_by_role("menuitem")
-                        .filter(has_text=request.model.label)
-                        .first.click()
-                    )
-                    break
-        await self._details(request.title, request.cover)
-        log.info("compose panel filled (instrumental=%s)", request.instrumental)
+            await dialog.locator("textarea").first.fill(request.lyrics or "")
+        await self._close_dialog(dialog)
+
+        # Optional title / cover
+        if request.title:
+            await page.locator(CHAT_BOX).fill(f"Title: {request.title}")
+        send = page.locator("button[aria-label='Send message']").first
+        if not await send.count() or not await send.is_enabled():
+            await page.locator(CHAT_BOX).fill("Create this song.")
+        log.info("style & lyrics filled (instrumental=%s)", request.instrumental)
 
     async def _details(self, title: str | None, cover: Cover | None) -> None:
         await self._expand("Details")
@@ -484,29 +624,50 @@ class MusicPage:
         await editor.fill(lyrics)
         await dialog.get_by_role("button", name="Done").click()
 
+    async def _dismiss_editor_tip(self) -> None:
+        got_it = self.page.get_by_role("button", name="Got it")
+        with contextlib.suppress(Exception):
+            if await got_it.count() and await got_it.first.is_visible():
+                await got_it.first.click()
+                await self.page.wait_for_timeout(200)
+
     async def compose_edit(self, request: EditRequest, clip_id: str) -> None:
         await self.goto_song(clip_id)
-        await self.song_menu("Remix", request.mode.label)
-        instruction = self.page.locator(INSTRUCTION)
-        await instruction.wait_for(state="visible", timeout=15_000)
-        if request.mode is not EditMode.COVER and (
-            request.start_s is not None or request.end_s is not None
-        ):
-            await self._panel_settings(
-                [
-                    format_time(request.start_s) if request.start_s is not None else "",
-                    format_time(request.end_s) if request.end_s is not None else "",
-                ]
+        notes: list[str] = []
+        if request.mode is EditMode.EXTEND:
+            await self.song_menu("Open in editor")
+            await self.page.locator(CHAT_BOX).wait_for(state="visible", timeout=15_000)
+            await self._dismiss_editor_tip()
+            await self.page.get_by_role("button", name="Extend").first.click()
+            await self.page.wait_for_timeout(250)
+            if request.start_s is not None or request.end_s is not None:
+                start_label = format_time(request.start_s or 0)
+                end_label = format_time(request.end_s) if request.end_s else "end"
+                notes.append(f"Extend range: {start_label}-{end_label}")
+            if request.prompt:
+                notes.append(request.prompt)
+        elif request.mode is EditMode.COVER:
+            await self.song_menu("Remix")
+            await self.page.locator(CHAT_BOX).wait_for(state="visible", timeout=15_000)
+            notes.append(f"Cover this song in the following style: {request.prompt}")
+        else:
+            await self.song_menu("Remix")
+            await self.page.locator(CHAT_BOX).wait_for(state="visible", timeout=15_000)
+            span = (
+                f" from {format_time(request.start_s)} to {format_time(request.end_s)}"
+                if request.start_s is not None and request.end_s is not None
+                else ""
             )
-        if request.prompt:
-            await instruction.fill(request.prompt)
+            notes.append(f"Replace the section{span}: {request.prompt or ''}".strip())
         if request.lyrics:
-            await self._edit_lyrics(request.lyrics)
+            notes.append(f"Lyrics:\n{request.lyrics}")
         if request.seed is not None:
-            await self._expand("Advanced")
-            await self.page.locator(_input_after("Seed")).fill(str(request.seed))
-        await self._details(request.title, request.cover)
-        log.info("%s panel filled for %s", request.mode.value, clip_id)
+            notes.append(f"Seed: {request.seed}")
+        if request.title:
+            notes.append(f"Title: {request.title}")
+        if notes:
+            await self.page.locator(CHAT_BOX).fill("\n".join(notes))
+        log.info("%s prepared for %s", request.mode.value, clip_id)
 
     async def region_label(self) -> str | None:
         label = self.page.get_by_text(re.compile(r"^(Extend|Replace) \d+:\d\d"))
@@ -552,10 +713,16 @@ class MusicPage:
         kinds: set[str] | None = None,
         timeout_s: float = 600,
     ) -> Watch:
-        """Press the compose panel's Generate and wait for the new songs."""
+        """Send the composed song/edit through Producer chat and wait for the new songs."""
 
         async def press() -> None:
-            await self.page.get_by_role("button", name="Generate", exact=True).last.click()
+            send = self.page.get_by_role("button", name="Send message")
+            deadline = time.monotonic() + 30
+            while not await send.is_enabled():
+                if time.monotonic() > deadline:
+                    raise FlowError("the Send button stayed disabled")
+                await asyncio.sleep(0.25)
+            await send.click()
             log.info("music generation submitted")
 
         return await self._run(
@@ -564,24 +731,60 @@ class MusicPage:
 
     async def variation(self, clip_id: str) -> Watch:
         await self.goto_song(clip_id)
+        await self.song_menu("Open in editor")
+        btn = self.page.locator("button[aria-label='Make another take']").first
+        await btn.wait_for(state="visible", timeout=15_000)
+        await self._dismiss_editor_tip()
         return await self._run(
-            lambda: self.song_menu("Remix", "Variation"), known={clip_id}, kinds=SONG_KINDS
+            lambda: btn.click(), known={clip_id}, kinds=SONG_KINDS, need_turn=False
         )
+
+    async def _set_trim_slider(self, slider: Any, target_s: float) -> None:
+        vmin = float(await slider.get_attribute("aria-valuemin") or 0)
+        vmax = float(await slider.get_attribute("aria-valuemax") or 0)
+        if vmax <= vmin:
+            raise FlowError("trim slider has an invalid range")
+        ratio = max(0.0, min(1.0, (target_s - vmin) / (vmax - vmin)))
+        track_box = await slider.locator("..").bounding_box()
+        handle_box = await slider.bounding_box()
+        if track_box and handle_box:
+            hx = handle_box["x"] + handle_box["width"] / 2
+            hy = handle_box["y"] + handle_box["height"] / 2
+            tx = track_box["x"] + track_box["width"] * ratio
+            await self.page.mouse.move(hx, hy)
+            await self.page.mouse.down()
+            await self.page.mouse.move(tx, hy, steps=10)
+            await self.page.mouse.up()
+            await self.page.wait_for_timeout(150)
+        await slider.focus()
+        for _ in range(30):
+            now = float(await slider.get_attribute("aria-valuenow") or 0)
+            if abs(now - target_s) <= 0.6:
+                break
+            await slider.press("ArrowRight" if now < target_s else "ArrowLeft")
+            await self.page.wait_for_timeout(50)
+            after = float(await slider.get_attribute("aria-valuenow") or 0)
+            if after == now:
+                break
 
     async def trim(self, clip_id: str, start: str, end: str) -> Watch:
         await self.goto_song(clip_id)
-        await self.song_menu("Remix", "Trim")
+        await self.song_menu("Trim")
         dialog = self.page.locator(DIALOG).last
-        fields = dialog.locator("input:not([type='checkbox'])")
-        await fields.first.wait_for(state="visible", timeout=8_000)
-        for index, value in enumerate((start, end)):
-            await fields.nth(index).fill(value)
-            await fields.nth(index).press("Enter")
+        start_slider = dialog.locator("[role='slider'][aria-label='Trim start']").first
+        end_slider = dialog.locator("[role='slider'][aria-label='Trim end']").first
+        await start_slider.wait_for(state="visible", timeout=8_000)
+        start_s = parse_time(start) or 0.0
+        end_s = parse_time(end) or 0.0
+        await self._set_trim_slider(start_slider, start_s)
+        await self._set_trim_slider(end_slider, end_s)
 
         async def press() -> None:
-            await dialog.get_by_role("button", name="Trim", exact=True).click()
+            await dialog.locator("button[aria-label='Save trim']").first.click()
 
-        return await self._run(press, known={clip_id}, kinds=TRIM_KINDS, timeout_s=300)
+        return await self._run(
+            press, known={clip_id}, kinds=TRIM_KINDS, need_turn=False, timeout_s=300
+        )
 
     async def stems(self, clip_id: str) -> Watch:
         await self.goto_song(clip_id)
@@ -619,11 +822,11 @@ class MusicPage:
         return target
 
     async def video(self, clip_id: str, template: VideoTemplate, folder: Path) -> Path:
-        """Render the song with a Download → Download video template and save the MP4."""
+        """Render the song with a Create video template and save the MP4."""
         await self.goto_song(clip_id)
 
         async def choose() -> None:
-            await self.song_menu("Download", "Download video")
+            await self.song_menu("Create video")
             dialog = self.page.locator(DIALOG).last
             await dialog.get_by_text(template.label, exact=True).first.click()
 

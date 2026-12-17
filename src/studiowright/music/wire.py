@@ -69,7 +69,7 @@ def _clip(clip_id: str, record: dict[str, Any]) -> Clip:
         kind=record.get("op_type"),
         created_at=record.get("created_at"),
         lyrics=lyrics_value.get("text") if isinstance(lyrics_value, dict) else None,
-        complete=status == "completed" and bool(record.get("wav_url")),
+        complete=status == "completed" and bool(record.get("wav_url") or record.get("audio_url")),
     )
 
 
@@ -124,6 +124,27 @@ class Turn:
             elif name in ("message", "suggestion") and isinstance(data, dict):
                 for part in data.get("parts") or []:
                     self._part(part, suggestion=name == "suggestion")
+
+    def merge_messages(self, messages: list[dict[str, Any]], *, since: float | None = None) -> None:
+        """Merge conversation history messages (from ``/mono/conversations/<id>``)."""
+        for message in messages:
+            if not isinstance(message, dict) or message.get("kind") != "response":
+                continue
+            parts = message.get("parts") or []
+            stamp = message.get("timestamp") or next(
+                (p.get("timestamp") for p in parts if isinstance(p, dict) and p.get("timestamp")),
+                None,
+            )
+            if since is not None and isinstance(stamp, str):
+                try:
+                    ts = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    ts = None
+                if ts is not None and ts < since:
+                    continue
+            for part in parts:
+                if isinstance(part, dict):
+                    self._part(part)
 
     def _part(self, part: dict[str, Any], suggestion: bool = False) -> None:
         kind = part.get("part_kind")

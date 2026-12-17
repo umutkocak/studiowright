@@ -31,13 +31,14 @@ SONG = "1e4f82e9-fe67-4e71-b538-5637f04adf1b"
 
 
 @pytest.mark.parametrize(
-    ("value", "seconds"), [("1:30", 90), ("90", 90), (120, 120), ("3:00", 180), (None, None)]
+    ("value", "seconds"),
+    [("0:30", 30), ("1:30", 90), ("90", 90), (120, 120), ("5:00", 300), (None, None)],
 )
 def test_parse_length(value: Any, seconds: int | None) -> None:
     assert parse_length(value) == seconds
 
 
-@pytest.mark.parametrize("value", ["0:30", "3:01", "abc", 45])
+@pytest.mark.parametrize("value", ["0:29", "5:01", "abc", 29, 301])
 def test_parse_length_rejects_out_of_range(value: Any) -> None:
     with pytest.raises(OptionError):
         parse_length(value)
@@ -70,10 +71,12 @@ def test_song_id_accepts_ids_urls_prefixes_and_last() -> None:
         song_id("my song")
 
 
-def test_request_defaults_to_instrumental_wav_lyria_3_5() -> None:
+def test_request_defaults_to_instrumental_wav_lyria_4() -> None:
     request = MusicRequest.build("calm piano")
     assert request.instrumental
-    assert (request.model, request.audio_format) == (MusicModel.LYRIA_3_5, AudioFormat.WAV)
+    assert (request.model, request.audio_format) == (MusicModel.LYRIA_4, AudioFormat.WAV)
+    assert MusicModel.LYRIA_4.label == "Lyria 4"
+    assert MusicRequest.build("pop", model="lyria-3.5").model is MusicModel.LYRIA_3_5
     assert not MusicRequest.build("pop", lyrics="la la").instrumental
     assert MusicRequest.build("pop", audio_format="mp3").audio_format is AudioFormat.MP3
 
@@ -216,9 +219,100 @@ def test_music_group_defaults_to_create() -> None:
 def test_result_kinds_use_flow_music_op_types() -> None:
     from studiowright.music import page
 
-    kinds = page.SONG_KINDS | page.EDIT_KINDS | page.TRIM_KINDS | page.STEM_KINDS
-    assert all(kind.startswith("audio__") for kind in kinds)
-    assert "audio__render_edit" in page.EDIT_KINDS
+    assert {"audio__create_song", "create_song", "lyria__generate_song"} <= page.SONG_KINDS
+    assert {"audio__render_edit", "lyria__edit_song", "lyria__generate_song"} <= page.EDIT_KINDS
+    assert {"audio__apply_effect", "audio__trim_song", "trim_song"} <= page.TRIM_KINDS
+    assert {"audio__split_stems", "split_stems"} <= page.STEM_KINDS
+
+
+def test_turn_merges_mono_conversation_messages() -> None:
+    turn = Turn()
+    turn.merge_messages(
+        [
+            {
+                "kind": "response",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "parts": [{"part_kind": "text", "content": "Old turn"}],
+            },
+            {
+                "kind": "response",
+                "timestamp": "2026-12-17T05:00:00Z",
+                "parts": [
+                    {"part_kind": "text", "content": "New song ready."},
+                    {
+                        "part_kind": "tool-call",
+                        "tool_name": "lyria__generate_song_async",
+                        "tool_call_id": "tc1",
+                        "args": {"song_plan_id": "sp1"},
+                    },
+                    {
+                        "part_kind": "tool-call",
+                        "tool_name": "synthetic__suggest_actions",
+                        "tool_call_id": "tc2",
+                        "args": {"action1": "Make it faster"},
+                    },
+                ],
+            },
+        ],
+        since=1797480000.0,  # 2026-12-17T04:00:00Z
+    )
+    assert turn.texts == ["New song ready."]
+    assert [c["tool"] for c in turn.tool_calls] == ["lyria__generate_song_async"]
+    assert turn.suggestions == ["Make it faster"]
+
+
+async def test_watch_handles_mono_conversation_and_clips() -> None:
+    from studiowright.music.page import SONG_KINDS, Watch
+
+    with Watch(_QuietPage(), kinds=SONG_KINDS) as watch:  # type: ignore[arg-type]
+        watch.submitted = 1
+        watch.bodies.append(
+            (
+                "/mono/conversation",
+                200,
+                json.dumps({"job_id": "j1", "conversation_id": "c1"}),
+            )
+        )
+        watch.bodies.append(
+            (
+                "/clips",
+                200,
+                json.dumps(
+                    {
+                        "clips": {
+                            SONG: {
+                                "id": SONG,
+                                "op_type": "lyria__generate_song",
+                                "duration": {"status": "completed", "value": "60.2"},
+                                "audio_url": f"https://media.flowmusic.app/clips/{SONG}.m4a",
+                            }
+                        }
+                    }
+                ),
+            )
+        )
+        watch.bodies.append(
+            (
+                "/mono/conversations/c1?since=m1",
+                200,
+                json.dumps(
+                    {
+                        "id": "c1",
+                        "messages": [
+                            {
+                                "kind": "response",
+                                "timestamp": "2099-01-01T00:00:00Z",
+                                "parts": [{"part_kind": "text", "content": "Done."}],
+                            }
+                        ],
+                    }
+                ),
+            )
+        )
+        await watch.wait(timeout_s=5, min_clips=1, need_turn=True, settle_s=0.05)
+    assert watch.turn.conversation_id == "c1"
+    assert watch.turn.texts == ["Done."]
+    assert [c.clip_id for c in watch.ready_clips()] == [SONG]
 
 
 class _QuietPage:
