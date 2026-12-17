@@ -15,21 +15,20 @@ StudioWright drives Google Flow's and Google Flow Music's web UIs in the user's 
 
 ## Images and video (Google Flow)
 
-- Images: `flow_generate_image(prompt, model, aspect, count, refs)`.
+- Images: `flow_generate_image(prompt, model, aspect, count, refs, resolution, thinking)`.
   - The default is Nano Banana 2.1 at 16:9 and x1. Images cost no credits.
+  - `nano-banana-3` is Flow's most precise model: `resolution` "1k" or "2k" (default 2k). `thinking` ("low", "medium", "high") works on 3 (default medium) and 2.1 (default high). `nano-banana-2-lite` has neither. `nano-banana-pro` leaves Flow on 22 December 2026 and is already missing on some accounts.
+  - Aspects: 8:1, 4:1, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3, 9:16, 1:4, 1:8. Video takes 16:9 and 9:16 only.
   - `refs` takes local file paths or media ids. Local files are uploaded once and reused by content afterwards.
 - Video: `flow_generate_video(prompt, model, mode, start, end, refs, aspect, resolution, duration, count, size, max_credits, dry_run)`.
   - Video costs credits. Use `dry_run=true` first to learn Flow's price for free, and pass `max_credits` so a call never spends more than agreed.
-  - Prices seen on 25 Oct 2026: Omni 360p 4 s = 4, Veo Lite = 10, Veo Fast = 10 or 20 (it
-    differed between accounts), Veo Quality = 100 credits. Prices change; `dry_run=true` shows
-    the account's current one for free and uploads nothing (frames and refs do not change it).
-  - Confirm with the user before making several clips or using Veo Quality.
+  - Omni 1.2 at 720p costs 3 credits a second up to 10 s and 6 a second beyond (8 s = 24); at 360p 1 a second (2 beyond 10 s). Veo Lite is 10 credits, 5 on an Ultra account (17 Dec 2026). Prices change; `dry_run=true` shows the account's current one for free and uploads nothing (frames and refs do not change it).
+  - Confirm with the user before making several clips. `flow_credits` shows the balance (free).
   - `mode="frames"`: optional `start` and `end` frames (file or media id). With neither, it is text-to-video.
   - `mode="ingredients"`: `refs` are reference images.
-  - Models: `omni-flash` (Omni 1.1, the default), `omni-flash-1.2`, `veo-lite`, `veo-fast`, `veo-quality`. Flow retires Omni 1.1, Veo Fast and Veo Quality on 5 Dec 2026.
-  - `resolution` (360p/720p) and `duration` apply to Omni only: Omni 1.1 takes 4/6/8/10 s, Omni 1.2 any whole second from 3 to 15.
-  - Omni 1.2 at 720p costs 3 credits a second up to 10 s and 6 a second beyond (8 s = 24, twice Omni 1.1); at 360p 1 a second (2 beyond 10 s).
-- `size` downloads Flow's own other sizes: images `2K` (upscaled); clips `1080p` from a 720p clip, `720p` from a 360p clip, `270p` (GIF).
+  - Models: `omni-flash-1.2` (default) and `veo-lite`. `omni-flash` (Omni 1.1), `veo-fast` and `veo-quality` are inactive: Google withdrew them in December 2026 and StudioWright refuses them with the successor's name. Tell the user and offer `omni-flash-1.2`; it costs twice what Omni 1.1 did.
+  - `resolution` (360p/720p) applies to Omni only. `duration`: Omni 1.2 any whole second from 3 to 15; Veo Lite 4, 6 or 8 where the account offers a choice, else 8.
+- `size` downloads Flow's own other sizes: images `2K`, and `4K`/`8K` where the plan allows; clips `1080p` from a 720p clip, `720p` from a 360p clip, `270p` (GIF).
 - `flow_options` lists every model and option.
 
 ## Music (Google Flow Music)
@@ -38,7 +37,7 @@ Flow Music has its own credit balance. Songs are referred to by the `id` values 
 
 - New song: `music_generate(sound, lyrics, bpm, length, seed, model, title, cover_image, cover_prompt, audio_format)`.
   - `sound` describes style, instruments and mood. Leave `lyrics` empty for an instrumental; any language works.
-  - `length` is "1:00"-"3:00". `audio_format` is "wav" (48 kHz, default), "m4a" or "mp3".
+  - `model` is "lyria-4" (default) or "lyria-3.5". `length` is "0:15"-"5:00" in steps of 5 s. The Producer sometimes returns two songs. `audio_format` is "wav" (48 kHz, default), "m4a" or "mp3".
 - Change a song: `music_edit(song, mode, prompt, lyrics, start, end, ...)`.
   - `extend`: continue the song; `start` = where the extension begins, `end` = where the new song ends.
   - `cover`: the whole song in another style; `prompt` is required.
@@ -48,7 +47,7 @@ Flow Music has its own credit balance. Songs are referred to by the `id` values 
 - `music_stems(song)`: drums, bass, vocals and other as separate files (free).
 - `music_video(song, template)`: a vertical MP4 over the cover art (`simple`, `modern`, `player`; free). If one template fails, try another.
 - `music_download(songs, audio_format)`: existing songs again, any format.
-- `music_chat(message, session, audio, images, confirm_rights)`: the Producer agent can write or edit lyrics, plan a song, remix uploaded audio, or make an AI music video. Continue a conversation with the `session` a previous reply returned. Chatting is free; songs it makes cost credits, and AI music videos can be expensive, so ask the user first.
+- `music_chat(message, session, audio, images, confirm_rights)`: the Producer agent can write or edit lyrics, plan a song, remix uploaded audio, or make an AI music video. Without `session` it continues the account's one ongoing main chat; pass a `session` for another one. Chatting is free; songs it makes cost credits, and AI music videos can be expensive, so ask the user first.
 - `music_upload(file, confirm_rights)`: the user's own audio becomes a private song that `music_edit` and `music_stems` accept.
 - **Rights:** Flow Music asks the user to confirm they have the rights to uploaded audio and images. Set `confirm_rights=true` only after the user has said so. Never decide it yourself.
 - **Costs:** about 5 credits per new song, extension, cover, replacement or variation, and about 30-50 s each. Ask before making many.

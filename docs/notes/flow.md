@@ -1,6 +1,6 @@
 # Google Flow: how StudioWright drives it
 
-Notes from StudioWright's own probes on a test profile (October 2026). They describe what
+Notes from StudioWright's own probes on test profiles (October to December 2026). They describe what
 the code relies on, so a Flow update can be traced quickly. Flow changes often; re-measure
 before trusting a detail here.
 
@@ -31,8 +31,9 @@ request the page signed would be circumvention. So:
 - StudioWright never mints, replays, rewrites or forges such requests, never uses
   `page.route`, and never exports cookies;
 - it only reads Flow's replies (`page.on("response")`) to learn ids and download URLs;
-- token-free calls the page itself makes (project creation, `jHPbke`) may be sent from
-  the page with its own session values.
+- token-free calls the page itself makes may be sent from the page with its own session
+  values (`flow/rpc.py`): project creation (`jHPbke`), one medium's record with its signed
+  URLs (`as29s`) and the credit balance (`nzlxg`).
 
 ## Wire facts StudioWright reads
 
@@ -46,22 +47,34 @@ request the page signed would be circumvention. So:
 
   | RPC | Role |
   | --- | --- |
-  | `ogiZ0b` | image generation (one held reply, no polling) |
+  | `Z9cAtf` | image submit, classic layout (2026-12-17) |
+  | `iFxMud` | status poll for images and clips, every ~5 s (2026-12-17) |
+  | `vrrFtb` / `bOKtO` | workflows / media records by workflow id; the direct layout reads its new jobs with them |
+  | `nzlxg` | the account's credits, `[balance, …]` |
+  | `ogiZ0b` | image generation until December 2026 (one held reply, no polling) |
   | `maseQ` | upload |
   | `YhhmEf` / `eb1hJf` / `MZZa6b` / `nprQif` | video: text / start frame / ingredients / start+end |
-  | `jwpduf` | video status poll (every ~5 s) |
-  | `as29s` | fresh signed URLs (fetched by the edit view) |
+  | `jwpduf` | video status poll until December 2026 |
+  | `as29s` | one medium's record with fresh signed URLs; payload `["<media id>"]`, sent by the page when a download button is pressed |
   | `jHPbke` | project creation (token-free) |
   | `Zzl0ze` | the project's media list, loaded with the project page (2026-10-25) |
   | `SPrCad` | upscale behind a 2K/4K download; refused with code 7 / `PUBLIC_ERROR_UNUSUAL_ACTIVITY` after ~45 upscales in 37 min (2026-10-11) |
 
-- **Image reply.** One tuple per image: `[media_id, _, workflow_id, …, [DETAILS, _, [w, h]]]`
+- **December 2026: images are followed like clips.** The submit answers with a record
+  (status 6), `iFxMud` polls it (2, then 3), and DETAILS names the file by a serving token,
+  `https://lh3.googleusercontent.com/asb/<token>`, instead of a signed URL. `=s0` serves the
+  full size but re-encoded (a 2.7 MB original came as 0.7 MB), and `=mm,22,18` a clip, so
+  StudioWright asks `as29s` for the original's `flow-content.google` URL and keeps the token
+  as the way out. The image block carries `[width, height]`.
+- **The direct layout submits elsewhere.** A slash command goes through the agent's chat
+  channel (`…/flowCreationAgent/streamCreationAgentChat/channel`, a WebChannel), whose
+  answer names the new workflow; the page then reads it with `vrrFtb` / `bOKtO` and polls
+  `iFxMud`. A refusal can only show up in that answer, so it is read too.
+- **Image reply (until December 2026).** One tuple per image: `[media_id, _, workflow_id, …, [DETAILS, _, [w, h]]]`
   with a signed `flow-content.google` URL in DETAILS.
 - **Video record.** `[media_id, project_id, workflow_id, …, DETAILS]`, status at
   `DETAILS[8][0]`: 6 queued, 2 running, 3 done. New clips are recognized by this shape in
   any reply, because ingredients mode never fetches the finished URL on its own.
-- **Fresh URLs.** Opening `/project/<pid>/edit/<workflow_id>` makes the page fetch fresh
-  signed URLs for the project's media.
 - **Media list (`Zzl0ze`).** Workflow records
   `[workflow_id, null, null, [title, [s, ns], null, null, media_id, generation_id, …], project_id]`
   (uploads have no generation id) and media records
@@ -78,6 +91,22 @@ request the page signed would be circumvention. So:
 
 ## UI facts
 
+- **Two layouts (2026-12-17).** Classic (Pro accounts): the prompt box always shows its
+  settings button; image/video and frames/ingredients are radios in the pane; a switch
+  (`button.switch`, icon `spark` / `spark_off`) turns the agent on, which hides the settings
+  button. Direct (early release for Ultra, `flow-prompt-box.is-agent-centric`): the box
+  belongs to the agent; typing `/` opens `flow-direct-command-menu` with `image`, `videocam`
+  and `motion_blur` (start/end frames), and the chosen command shows as a chip and brings the
+  settings button. Submitting without the chip would hand the prompt to the agent, so
+  StudioWright checks for it every time. The chip's close button has the same icon as the
+  box's clear button.
+- Image settings (both layouts): aspect menu with 14 ratios, model menu, then, per model and
+  account, resolution (`1k` / `2k`, Nano Banana 3) and a thinking level (three buttons with
+  translated texts after `.settings-thinking-level-heading`). Flow remembers the last choice
+  for the next job, so the model's preset (3: 2k, medium; 2.1: high) is set again each time.
+- Choosing an entry in a media picker attaches it and closes the picker. Its "add to prompt"
+  button, when pressed while the picker closes, fails as detached.
+- A grid tile's name is the `aria-label` of `flow-grid-tile-container`.
 - Since 2026-10-11 the project page has a left sidebar (all media, images, videos,
   characters, scenes, uploads) and shows two large tiles per row. The grid is a virtual
   scroller (`.cdk-virtual-scrollable`): only ~16 tiles exist at a time, and a project of
@@ -104,10 +133,10 @@ request the page signed would be circumvention. So:
   resolution); the pane sometimes needs a second click to open.
 - The end frame is set from the empty chip → the asset whose `/asb/<token>` matches the
   grid image → "add to prompt".
-- Upload: Ctrl+U after blurring the composer, with the toolbar's add → upload as a
-  fallback. Do not reload after an upload: a reloaded grid lags one upload behind.
+- Upload: Ctrl+U after blurring the composer, with the media picker's upload button as a
+  fallback (the first add button of the direct layout's page makes a collection). Do not reload after an upload: a reloaded grid lags one upload behind.
 - Sized downloads come from the edit view's download menu; entries are matched by their
-  leading token (1K, 2K, 270p, 360p, 720p, 1080p, 4K). The button is disabled until the
+  leading token (1K, 2K, 4K, 8K, 270p, 360p, 720p, 1080p). Nano Banana 3's 2K is an original. The button is disabled until the
   medium has loaded.
 
 **Omni 1.2 Flash (2026-11-07).** The model menu lists it first. Each entry keeps the
@@ -120,17 +149,16 @@ name. Omni 1.2 picks its length with a slider (`flow-duration-slider`, a range i
 
 Upscales are paced on their own (60 s + jitter) and pause for an hour after a refusal;
 the refusal is read from the `SPrCad` reply, because the page itself shows nothing.
-Flow's credit balance is not shown as a number anywhere in the UI (only a "credits
-running low" banner); StudioWright records it from video submit replies.
+Flow's credit balance is not shown as a number in the project view; StudioWright asks for it
+the way the page does (`nzlxg`).
 
 | Job | Flow credits |
 | --- | --- |
 | Image (any Nano Banana model) | 0 (daily quota) |
-| Omni Flash, 360p, 4 s | 4 |
-| Omni Flash, 720p, 4 / 6 / 8 / 10 s | 7 / 10 / 12 / 15 (not linear) |
+| Omni 1.1 Flash (withdrawn), 720p, 4 / 6 / 8 / 10 s | 7 / 10 / 12 / 15 (not linear) |
 | Omni 1.2 Flash, 720p, 3-10 s / 11-15 s | 3 a second / 6 a second (8 s = 24, 15 s = 60) |
 | Omni 1.2 Flash, 360p, 3-10 s / 11-15 s | 1 a second / 2 a second (15 s = 20) |
-| Veo Lite / Fast / Quality | 10 / 10 or 20 / 100 (Fast: 10 on one account, 20 on another, 25 Oct 2026; a start frame does not change the price) |
+| Veo Lite | 10; 5 on Ultra at 4, 6 or 8 s (2026-12-17). A start frame does not change a price |
 
 Prices are read from Flow's own settings pane before submitting (`--dry-run`,
 `--max-credits`). Submits are spaced 20 s apart plus 0-6 s of jitter per profile, across

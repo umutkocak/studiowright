@@ -104,7 +104,7 @@ def served_record(media_id: str, status: int, size: list[int] | None) -> list:
     return [media_id, PROJECT, WF, None, None, details, [file, None, size, None, None, [SERVED]]]
 
 
-SERVED = "https://lh3.googleusercontent.com/asb/AEOJRHfEdZnf_eHS-w"
+SERVED = "https://lh3.googleusercontent.com/asb/EXAMPLE_serving-token"
 
 
 def test_media_records_follow_a_clip_from_queue_to_signed_url() -> None:
@@ -163,7 +163,7 @@ def test_workflow_ids_from_records() -> None:
 
 
 def test_account_credits() -> None:
-    assert r.account_credits([3757, 8, 9, 3, None, 3757, [1797635976, 532000000]]) == 3757
+    assert r.account_credits([427, 8, 9, 3, None, 427, [1800000000, 5]]) == 427
     assert r.account_credits([True, 1]) is None
     assert r.account_credits([]) is None
     assert r.account_credits({"credits": 5}) is None

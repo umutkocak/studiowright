@@ -41,7 +41,9 @@ organise or socialise songs rather than make them.
   `POST /__api/mono/tool-call`, `POST /__api/producer/tool-call`, and `POST /__api/conversation`
   return `{"job_id", "conversation_id", …}`.
 - Main chat uses a persistent SSE stream `GET /__api/mono/conversations/<id>/stream` (never
-  closes on its own) and fetches turn history via
+  closes on its own): `run_started {run_id, job_id}`, `part_finalized {run_id, part}`,
+  `run_ended {run_id, outcome}`. `music/stream.py` copies it as it arrives. The page also
+  fetches turn history via
   `GET /__api/mono/conversations/<id>?since=<msg_id>` once the turn finishes (`messages` list
   with `kind: "response"`, `parts` containing `text`, `tool-call`, `synthetic__suggest_actions`).
 - Legacy sessions use `GET /__api/messages/<job>/stream?last_id=0` (SSE events ending with
@@ -65,13 +67,20 @@ organise or socialise songs rather than make them.
 ## UI facts
 
 - **Style & Lyrics dialogs (2026-12-17).** Opened from `+` (`button[aria-label='Add audio or image']`).
-  In Style: textarea, model (`Lyria 4` default, `Lyria 3.5`, `Lyria 3 Pro`), BPM popover,
-  Duration popover (`0:30`–`5:00` presets or `input[aria-label='Song length']` slider),
+  In Style: textarea, model (`Lyria 4` default, `Lyria 3.5`), BPM popover,
+  Duration popover (`0:30`–`5:00` presets or `input[aria-label='Song length']` slider,
+  15-300 s in steps of 5),
   `input[aria-label='Seed']`. In Lyrics: `button[aria-label='Toggle instrumental mode']`
   switch + textarea. Both dialogs save on `button[data-sheet-primary-action]` (its
   `aria-label` flips from `Close` to `Done` when dirty; pressing `Escape` discards edits).
   Existing chips are cleared with `Remove style` / `Remove lyrics` before filling.
-- **Trim dialog.** `[role='slider'][aria-label='Trim start']` and `Trim end` sliders +
+- **Title and cover art** are set on a finished song: song menu → Edit details (`Song name`,
+  Upload / Generate, Save).
+- **Lost Send.** Right after Remix opens the chat, the first press of Send can do nothing;
+  the message then stays in the box.
+- **Make another take** asks for the song's status once ("queued") and then only for the
+  song, whose `op_id` names the operation.
+- **Trim dialog.** Arrow keys move a handle by a fiftieth of the song, dragging by pixels. `[role='slider'][aria-label='Trim start']` and `Trim end` sliders +
   `button[aria-label='Save trim']`.
 - The song page's own "…" menu is `main button[aria-haspopup='menu']`; the player bar's
   "More options for …" button sits outside `<main>` and belongs to whatever is playing.
@@ -107,6 +116,6 @@ organise or socialise songs rather than make them.
 | MP3 / converted WAV download | 11-13 s | 0 |
 | Cover from a prompt | ~15 s | about 0.5 |
 
-Audio is 48 kHz 16-bit stereo WAV. Lengths are 0:30-5:00 for new songs (`Lyria 4` default);
+Audio is 48 kHz 16-bit stereo WAV. Lengths are 0:15-5:00 for new songs (`Lyria 4` default);
 an extension can reach past that. The Producer sometimes returns two takes and asks which
 is better ("No credits used"); StudioWright saves both.

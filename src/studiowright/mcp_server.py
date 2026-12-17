@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from studiowright import paths
+from studiowright.chrome import ChromeError
 from studiowright.flow.options import (
     COUNTS,
     IMAGE_RESOLUTIONS,
@@ -21,10 +26,13 @@ from studiowright.flow.options import (
     Aspect,
     ImageModel,
     ImageOptions,
+    OptionError,
     VideoMode,
     VideoModel,
     VideoOptions,
 )
+from studiowright.flow.page import FlowError
+from studiowright.flow.rpc import NotSignedIn
 from studiowright.music.options import (
     AudioFormat,
     ChatRequest,
@@ -32,9 +40,11 @@ from studiowright.music.options import (
     MusicRequest,
     VideoTemplate,
 )
-from studiowright.pacing import Governor, PaceSettings, save_pace
+from studiowright.pacing import CoolingDown, Governor, PaceSettings, save_pace
 from studiowright.store import Store
 from studiowright.studio import ImageRequest, Studio, VideoRequest
+
+log = logging.getLogger("studiowright.mcp")
 
 INSTRUCTIONS = """\
 StudioWright drives Google Flow (images and video) and Google Flow Music (songs and
@@ -59,6 +69,31 @@ own subscriptions and credits.
 
 server = MCPServer("studiowright", instructions=INSTRUCTIONS)
 
+#: Errors whose message is written for the person (or agent) who made the call.
+_PLAIN = (FlowError, NotSignedIn, CoolingDown, ChromeError, OptionError, FileNotFoundError)
+
+
+def tool[**P, R](operation: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
+    """Register a tool whose failures reach the caller with their reason. The MCP library
+    hides any other exception behind "Error executing tool …", which would leave an agent
+    guessing at a refusal, a cooldown or a withdrawn model."""
+
+    @functools.wraps(operation)
+    async def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return await operation(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            text = str(exc).strip() or type(exc).__name__
+            if not isinstance(exc, _PLAIN):
+                log.exception("%s failed", operation.__name__)
+                text = f"{type(exc).__name__}: {text.splitlines()[0]}"
+            raise ToolError(text) from exc
+
+    server.tool()(run)
+    return run
+
 
 def _profile(profile: str | None) -> str:
     return profile or os.environ.get("STUDIOWRIGHT_PROFILE") or paths.DEFAULT_PROFILE
@@ -68,7 +103,7 @@ def _out(out_dir: str | None) -> Path | None:
     return Path(out_dir).expanduser() if out_dir else None
 
 
-@server.tool()
+@tool
 async def flow_options() -> dict[str, Any]:
     """List every model and option Flow offers, with the defaults.
 
@@ -119,7 +154,7 @@ async def flow_options() -> dict[str, Any]:
     }
 
 
-@server.tool()
+@tool
 async def flow_generate_image(
     prompt: str,
     model: str = ImageModel.NANO_BANANA_2_1.value,
@@ -157,7 +192,7 @@ async def flow_generate_image(
         return await studio.image(request)
 
 
-@server.tool()
+@tool
 async def flow_generate_video(
     prompt: str,
     model: str = VideoOptions().model.value,
@@ -214,7 +249,7 @@ async def flow_generate_video(
         return await studio.video(request)
 
 
-@server.tool()
+@tool
 async def music_generate(
     sound: str,
     lyrics: str | None = None,
@@ -256,7 +291,7 @@ async def music_generate(
         return await studio.music(request)
 
 
-@server.tool()
+@tool
 async def music_edit(
     song: str,
     mode: str,
@@ -309,7 +344,7 @@ async def music_edit(
         return await studio.music_edit(request)
 
 
-@server.tool()
+@tool
 async def music_stems(
     song: str, audio_format: str = "wav", out_dir: str | None = None, profile: str | None = None
 ) -> dict[str, Any]:
@@ -318,7 +353,7 @@ async def music_stems(
         return await studio.music_stems(song, AudioFormat(audio_format), _out(out_dir))
 
 
-@server.tool()
+@tool
 async def music_video(
     song: str, template: str = "simple", out_dir: str | None = None, profile: str | None = None
 ) -> dict[str, Any]:
@@ -331,7 +366,7 @@ async def music_video(
         return await studio.music_video(song, VideoTemplate(template), _out(out_dir))
 
 
-@server.tool()
+@tool
 async def music_download(
     songs: list[str],
     audio_format: str = "wav",
@@ -343,7 +378,7 @@ async def music_download(
         return await studio.music_download(songs, AudioFormat(audio_format), _out(out_dir))
 
 
-@server.tool()
+@tool
 async def music_library(limit: int = 20, profile: str | None = None) -> dict[str, Any]:
     """The newest songs in the Flow Music account (ids, titles, lengths, kinds) and the
     credit balance and plan. Free."""
@@ -351,7 +386,7 @@ async def music_library(limit: int = 20, profile: str | None = None) -> dict[str
         return await studio.music_library(limit)
 
 
-@server.tool()
+@tool
 async def music_chat(
     message: str,
     session: str | None = None,
@@ -387,7 +422,7 @@ async def music_chat(
         return await studio.music_chat(request)
 
 
-@server.tool()
+@tool
 async def music_upload(
     file: str, confirm_rights: bool = False, profile: str | None = None
 ) -> dict[str, Any]:
@@ -398,7 +433,7 @@ async def music_upload(
         return await studio.music_upload(file, confirm_rights=confirm_rights)
 
 
-@server.tool()
+@tool
 async def flow_upload(
     files: list[str], project: str | None = None, profile: str | None = None
 ) -> dict[str, Any]:
@@ -407,7 +442,7 @@ async def flow_upload(
         return await studio.upload(files, project)
 
 
-@server.tool()
+@tool
 async def flow_download(
     media_ids: list[str],
     project: str | None = None,
@@ -422,7 +457,7 @@ async def flow_download(
         return await studio.download(media_ids, project, _out(out_dir), size)
 
 
-@server.tool()
+@tool
 async def flow_list_media(
     project: str | None = None, limit: int = 50, profile: str | None = None
 ) -> dict[str, Any]:
@@ -432,7 +467,7 @@ async def flow_list_media(
         return await studio.media(project, limit)
 
 
-@server.tool()
+@tool
 async def flow_doctor(
     project: str | None = None, music: bool = False, profile: str | None = None
 ) -> dict[str, Any]:
@@ -443,7 +478,7 @@ async def flow_doctor(
         return await studio.doctor(project, music)
 
 
-@server.tool()
+@tool
 async def flow_pace(
     gap_s: float | None = None,
     jitter_s: float | None = None,
@@ -473,7 +508,7 @@ async def flow_pace(
     }
 
 
-@server.tool()
+@tool
 async def flow_create_project(
     title: str | None = None, make_default: bool = True, profile: str | None = None
 ) -> dict[str, Any]:
@@ -485,14 +520,14 @@ async def flow_create_project(
     return {"project_id": project_id, "default": make_default}
 
 
-@server.tool()
+@tool
 async def flow_use_project(project_id: str, profile: str | None = None) -> dict[str, Any]:
     """Make an existing Flow project (id from its URL) the default."""
     Studio(_profile(profile)).use_project(project_id)
     return {"default_project": project_id}
 
 
-@server.tool()
+@tool
 async def flow_credits(profile: str | None = None) -> dict[str, Any]:
     """The account's Flow credit balance, read live (free)."""
     name = _profile(profile)
@@ -500,7 +535,7 @@ async def flow_credits(profile: str | None = None) -> dict[str, Any]:
         return {"profile": name, "credits": await studio.credits()}
 
 
-@server.tool()
+@tool
 async def flow_status(profile: str | None = None, limit: int = 10) -> dict[str, Any]:
     """Default project, known projects, recent jobs and pacing/cooldown state."""
     name = _profile(profile)

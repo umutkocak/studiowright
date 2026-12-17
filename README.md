@@ -102,26 +102,30 @@ What makes it different:
 ## Features
 
 **Images (Google Flow)**
-- Nano Banana 2.1 (default), Nano Banana Pro and Nano Banana 2 Lite.
-- Aspect ratios 16:9, 4:3, 1:1, 3:4, 9:16; one to four images per call.
+- Nano Banana 2.1 (default), Nano Banana 3 and Nano Banana 2 Lite; Nano Banana Pro until
+  Flow withdraws it on 22 December 2026 (some accounts no longer have it).
+- Nano Banana 3 generates at 1K or 2K, and 3 and 2.1 take a thinking level (low, medium,
+  high).
+- All fourteen aspect ratios, from 8:1 through 21:9, 16:9, 1:1 and 9:16 to 1:8; one to four
+  images per call.
 - Reference images from files or earlier results; each file is uploaded once per project
   and then reused by content.
-- Downloads at Flow's own sizes: 1K (original), 2K (upscaled by Flow), 4K where the plan
-  allows.
+- The original file, or Flow's own larger sizes: 2K, and 4K or 8K where the plan allows.
 
 **Video (Google Flow)**
-- Omni 1.1 Flash (default), Omni 1.2 Flash, Veo 3.1 Lite, Fast and Quality. Flow retires
-  Omni 1.1, Veo Fast and Veo Quality on 5 December 2026 (its menu says so).
+- Omni 1.2 Flash (default) and Veo 3.1 Lite. Google withdrew Omni 1.1 Flash, Veo 3.1 Fast
+  and Veo 3.1 Quality on 7 December 2026: StudioWright keeps them as
+  [inactive models](#inactive-models).
 - Text only, start frame, start and end frames, or ingredients (several reference images).
-- Omni: 360p / 720p. Omni 1.1 runs 4, 6, 8 or 10 s; Omni 1.2 any whole number of seconds
-  from 3 to 15. Aspect 16:9 or 9:16.
+- Omni 1.2: 360p or 720p, any whole number of seconds from 3 to 15. Veo Lite: 4, 6 or 8 s
+  where the account offers a choice, else 8 s. Aspect 16:9 or 9:16.
 - Downloads at 720p, 1080p or 4K (upscaled by Flow), or as a GIF.
 - `--dry-run` shows Flow's price without submitting; `--max-credits` refuses anything
   more expensive.
 
 **Music (Google Flow Music)**
-- Songs with your lyrics (any language) or instrumentals; Lyria 3.5 or Lyria 3 Pro;
-  BPM, length (1:00-3:00), seed, title, and cover art from a file or a prompt.
+- Songs with your lyrics (any language) or instrumentals; Lyria 4 (default) or Lyria 3.5;
+  BPM, length (0:15-5:00), seed, title, and cover art from a file or a prompt.
 - **Edit existing songs:** extend, cover in another style, replace a section, variation,
   trim.
 - **Stems:** drums, bass, vocals and other, each as its own file.
@@ -132,9 +136,11 @@ What makes it different:
 - **Your own audio:** upload a file and extend, cover or split it like any other song.
 
 **Automation**
-- CLI with `--json` output, an MCP server with 16 tools, and a Claude Code plugin with a
+- CLI with `--json` output, an MCP server with 20 tools, and a Claude Code plugin with a
   skill.
 - JSON Lines batch files that resume where they stopped and pass results between jobs.
+- Works with both of Flow's current layouts: the classic prompt box and the agent-first one
+  Ultra accounts are getting (where it uses `/image`, `/video` and `/animate`).
 - A job history (`sw jobs`) and a screenshot of the page whenever a job fails.
 
 ## Install
@@ -326,12 +332,13 @@ or in `~/.gemini/settings.json`:
 
 | Tool | What it does |
 | --- | --- |
-| `flow_generate_image` | Images with any model, aspect, count, references and download size |
+| `flow_generate_image` | Images with any model, aspect, count, resolution, thinking level, references and download size |
 | `flow_generate_video` | Clips with any model and mode, frames, references, size; `dry_run`, `max_credits` |
 | `flow_upload` / `flow_download` | Upload references once; fetch existing media again at any size |
 | `flow_list_media` | A project's media, newest first: id, kind, title, grid position |
 | `flow_create_project` / `flow_use_project` | Choose where Flow keeps the work |
-| `flow_options` / `flow_status` | Every model and option; recent jobs, pacing and cooldown |
+| `flow_options` / `flow_status` | Every model and option, with the inactive ones; recent jobs, pacing and cooldown |
+| `flow_credits` | Flow's credit balance, live (free) |
 | `flow_pace` | Show or save a profile's pacing (seconds between submits, cooldown) |
 | `flow_doctor` | Check that Flow's page still has every part StudioWright uses (free) |
 | `music_generate` | A song or instrumental, with lyrics, BPM, length, seed, model, title, cover art |
@@ -350,14 +357,16 @@ or in `~/.gemini/settings.json`:
 ### Images and video
 
 ```bash
-sw image "PROMPT" [--model nano-banana-2.1|nano-banana-pro|nano-banana-2-lite]
-                  [--aspect 16:9|4:3|1:1|3:4|9:16] [--count 1-4] [--ref FILE_OR_ID ...]
-                  [--size 1K|2K|4K] [--project ID] [--out DIR] [--json]
+sw image "PROMPT" [--model nano-banana-2.1|nano-banana-3|nano-banana-2-lite|nano-banana-pro]
+                  [--aspect 8:1|4:1|21:9|16:9|3:2|4:3|5:4|1:1|4:5|3:4|2:3|9:16|1:4|1:8]
+                  [--resolution 1k|2k] [--thinking low|medium|high]
+                  [--count 1-4] [--ref FILE_OR_ID ...]
+                  [--size 2K|4K|8K] [--project ID] [--out DIR] [--json]
 
-sw video "PROMPT" [--model omni-flash|omni-flash-1.2|veo-lite|veo-fast|veo-quality]
+sw video "PROMPT" [--model omni-flash-1.2|veo-lite]
                   [--mode frames|ingredients]
                   [--start FILE_OR_ID] [--end FILE_OR_ID] [--ref FILE_OR_ID ...]
-                  [--aspect 16:9|9:16] [--resolution 360p|720p] [--duration 4|6|8|10]
+                  [--aspect 16:9|9:16] [--resolution 360p|720p] [--duration 3-15]
                   [--size 720p|1080p|4K|270p] [--max-credits N] [--dry-run] [--json]
 
 sw upload FILE ...                 # upload references once, print their media ids
@@ -365,19 +374,27 @@ sw download MEDIA_ID ... [--size 2K|1080p]
 sw media list [--project ID] [--limit N] [--json]   # what a project holds, newest first
 sw project create "TITLE" | use ID | list
 sw run BATCH.jsonl [--keep-going]
-sw credits                         # Flow (as of the last clip) and Flow Music balances
+sw credits                         # Flow and Flow Music balances, live (free)
 sw pace [set --gap S --jitter S --cooldown S | --reset]   # show or save pacing
 sw doctor [--project ID] [--music]                  # check Flow's UI hooks; spends nothing
 sw jobs | sw window show|hide | sw stop | sw mcp
 ```
+
+#### Inactive models
+
+`omni-flash` (Omni 1.1), `veo-fast`, `veo-quality` and Flow Music's `lyria-3-pro` are gone
+from Google's menus. StudioWright still knows them and keeps the code that drives them, but
+refuses such a job before it opens Flow and names the successor, so an old script never
+spends on a different model without being told. If Google brings one back for your account,
+`STUDIOWRIGHT_ALLOW_RETIRED=1` uses it, and `sw doctor` points it out.
 
 ### Music
 
 `SONG` is a song id, a unique id prefix, a flowmusic.app song URL, or `last`.
 
 ```bash
-sw music "SOUND" [--lyrics TEXT | --lyrics-file FILE] [--bpm N] [--length 1:00-3:00] [--seed N]
-                 [--model lyria-3.5|lyria-3-pro] [--title T] [--cover IMAGE | --cover-prompt TEXT]
+sw music "SOUND" [--lyrics TEXT | --lyrics-file FILE] [--bpm N] [--length 0:15-5:00] [--seed N]
+                 [--model lyria-4|lyria-3.5] [--title T] [--cover IMAGE | --cover-prompt TEXT]
                  [--format wav|m4a|mp3] [--out DIR] [--json]
 
 sw music extend SONG [--from 0:45] [--until 2:30] [--prompt TEXT] [--lyrics-file FILE]
@@ -404,7 +421,7 @@ use an earlier job's result by its `id`.
 
 ```json
 {"id": "keeper", "kind": "image", "prompt": "a lighthouse keeper, flat 2D", "refs": ["style.png"]}
-{"id": "clip", "kind": "video", "prompt": "he turns to the sea", "start": "keeper", "duration": 6, "max_credits": 12}
+{"id": "clip", "kind": "video", "prompt": "he turns to the sea", "start": "keeper", "duration": 6, "max_credits": 18}
 {"id": "bed", "kind": "music", "sound": "calm piano underscore", "length": "1:30"}
 {"id": "bed-long", "kind": "music", "action": "extend", "song": "bed", "end": "2:30"}
 {"id": "bed-stems", "kind": "music", "action": "stems", "song": "bed-long"}
@@ -426,18 +443,16 @@ sw run shots.jsonl
 
 ## Costs and safety
 
-Prices as Flow and Flow Music showed them on 25 October 2026. They differ between accounts
-(Veo Fast was 10 credits on one and 20 on another that day) and Flow changes them: a dry
+Prices as Flow and Flow Music showed them on 17 December 2026. They differ between accounts
+(Veo Lite was 10 credits on one and 5 on another that day) and Flow changes them: a dry
 run (`--dry-run`, `dry_run=true`) shows your current price for free.
 
 | Google Flow | Credits |
 | --- | --- |
 | Image, any Nano Banana model | 0 (daily quota) |
-| Omni Flash clip, 360p, 4 s | 4 |
-| Omni Flash clip, 720p, 4 / 6 / 8 / 10 s | 7 / 10 / 12 / 15 |
 | Omni 1.2 Flash, 720p | 3 a second up to 10 s (8 s = 24), 6 a second beyond (15 s = 60) |
 | Omni 1.2 Flash, 360p | 1 a second up to 10 s, 2 a second beyond (15 s = 20) |
-| Veo 3.1 Lite / Fast / Quality, 8 s | 10 / 10 or 20 / 100 |
+| Veo 3.1 Lite | 10, or 5 on an Ultra account |
 
 | Google Flow Music | Credits | Time |
 | --- | --- | --- |
@@ -542,8 +557,8 @@ batches out. Do not run several profiles of the same account in parallel.
 
 Flow's grid only renders the tiles near the viewport. StudioWright finds older references
 by searching the prompt box's picker (uploads keep their `sw-<hash>` name) or by scrolling
-the grid from where the medium should be, and downloads open each medium's own edit view,
-so position in the grid does not matter. Uploaded images download only at their own size;
+the grid from where the medium should be, and downloads ask Flow for each medium by id, so
+position in the grid does not matter. Uploaded images download only at their own size;
 Flow upscales generated media only.
 </details>
 
@@ -582,6 +597,7 @@ the PATH. `sw mcp` run in a terminal should wait silently for input.
 | `STUDIOWRIGHT_UPSCALE_GAP_S`, `STUDIOWRIGHT_UPSCALE_JITTER_S` | spacing of upscaled downloads | 60 s + 0-20 s |
 | `STUDIOWRIGHT_UPSCALE_COOLDOWN_S` | pause of upscales after a refusal | 3600 s |
 | `STUDIOWRIGHT_IMAGE_TIMEOUT_S` | how long to wait for an image reply before looking in the project | 240 s |
+| `STUDIOWRIGHT_ALLOW_RETIRED` | `1` lets [inactive models](#inactive-models) through | off |
 | `STUDIOWRIGHT_SOURCE` | what the Claude Code plugin runs with `uvx --from` (e.g. a local checkout) | the plugin's own release |
 
 ### Several Google accounts
