@@ -102,6 +102,14 @@ request the page signed would be circumvention. So:
   settings button. Submitting without the chip would hand the prompt to the agent, so
   StudioWright checks for it every time. The chip's close button has the same icon as the
   box's clear button.
+- **The agent's box (2026-12-18).** Inside the direct layout's `flow-prompt-box` sits
+  `flow-creative-agent-prompt-box` > `flow-base-prompt-box` (composer, settings button,
+  `flow-generate-icon-button`). The classic box holds the same agent box while its agent
+  switch is on, with the settings button hidden. A user reported accounts (paid Gemini plan)
+  whose project page has no `flow-prompt-box` at all: the agent box sits alone in
+  `flow-agent-panel`, so every selector is scoped to either box, and the agent box alone
+  counts as the direct layout. A project id Flow does not know redirects to
+  `/404?reason=project`.
 - Image settings (both layouts): aspect menu with 14 ratios, model menu, then, per model and
   account, resolution (`1k` / `2k`, Nano Banana 3) and a thinking level (three buttons with
   translated texts after `.settings-thinking-level-heading`). Flow remembers the last choice

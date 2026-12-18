@@ -114,6 +114,14 @@ class AssetNotFound(FlowError):
     next_step: NextStep = "fix_input"
 
 
+class ProjectNotFound(FlowError):
+    """Flow has no such project for this account (deleted, or another account's)."""
+
+    exit_code = 16
+    next_step: NextStep = "fix_input"
+    charged: Charged | None = "no"
+
+
 class UpscaleRefused(FlowError):
     """Flow refused to upscale a download; ``unusual`` when it was an unusual-activity
     refusal, after which upscales must pause."""

@@ -9,6 +9,10 @@ image or video inside the settings pane. The *direct* one (an early release for 
 accounts, December 2026) is an agent chat whose box only generates directly after a slash
 command, ``/image``, ``/video`` or ``/animate``; the command then shows as a chip and brings
 the same settings button.
+
+The direct box is a ``flow-creative-agent-prompt-box`` inside the classic
+``flow-prompt-box``. Some accounts (reported 2026-12-18) get the agent box alone, in Flow's
+agent panel, with no ``flow-prompt-box`` around it; :data:`BOX` matches either.
 """
 
 from __future__ import annotations
@@ -19,10 +23,13 @@ def icon(name: str) -> str:
     return f":has(mat-icon:text-is('{name}'))"
 
 
-BOX = "flow-prompt-box"
+CLASSIC_BOX = "flow-prompt-box"
+#: The agent's prompt box: inside the classic box, or on its own in the agent panel.
+AGENT_BOX = "flow-creative-agent-prompt-box"
+BOX = f":is({CLASSIC_BOX}, {AGENT_BOX})"
 SETTINGS_BUTTON = f"{BOX} .settings-trigger-button"
 #: The direct layout's prompt box.
-DIRECT_BOX = f"{BOX}.is-agent-centric"
+DIRECT_BOX = f"{CLASSIC_BOX}.is-agent-centric"
 COMMAND_OPTION = "flow-direct-command-menu [role='option']"
 COMMAND_CHIP = f"{BOX} .direct-command-chip"
 COMMAND_REMOVE = f"{BOX} button.direct-command-chip-remove"

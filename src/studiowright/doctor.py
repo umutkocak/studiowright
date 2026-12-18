@@ -140,7 +140,10 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
         await need(s.PICKER_SEARCH, "the media picker's search field")
         await need(s.PICKER_UPLOAD, "the media picker's upload button")
         await close_popups()
-        layout = "direct layout (slash commands)" if direct else "classic layout"
+        layout = "classic layout"
+        if direct:
+            alone = not await page.locator(s.CLASSIC_BOX).count()
+            layout = f"direct layout ({'agent panel, ' if alone else ''}slash commands)"
         return f"{layout}: text field, generate button, media picker with search and upload"
 
     async def image_options() -> str:

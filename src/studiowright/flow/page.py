@@ -32,6 +32,7 @@ from studiowright.errors import (
     NotSignedIn,
     PageChanged,
     PartialUpload,
+    ProjectNotFound,
     QuotaReached,
     UnusualActivity,
     UpscaleRefused,
@@ -57,6 +58,8 @@ from studiowright.pacing import env_seconds
 log = logging.getLogger("studiowright.flow")
 
 FLOW_ROOT = "https://flow.google.com/"
+#: Where Flow sends a project id it does not know (``?reason=project``).
+NOT_FOUND_PATH = "/404"
 #: The image reply until December 2026: one held answer with every image in it.
 IMAGE_RPC = "ogiZ0b"
 #: The project's media list, loaded with the project page.
@@ -394,6 +397,11 @@ class FlowPage:
         """Wait for a prompt box StudioWright can drive, in either layout."""
         deadline = time.monotonic() + timeout_s
         while True:
+            if urlsplit(self.page.url).path.rstrip("/") == NOT_FOUND_PATH:
+                raise ProjectNotFound(
+                    f"Flow has no project {self.project_id} for this profile (deleted?); "
+                    "make one with `sw project create NAME --use`"
+                )
             await self.clear_blockers()
             if await self._shown(s.SETTINGS_BUTTON):
                 return
@@ -428,8 +436,14 @@ class FlowPage:
 
     async def direct(self) -> bool:
         """True in the direct layout, where the prompt box belongs to Flow's agent unless a
-        slash command is set."""
-        return bool(await self.page.locator(s.DIRECT_BOX).count())
+        slash command is set: the agent-centric classic box, or the agent's box on its own.
+        (The classic layout with its agent switched on also holds an agent box, inside a
+        plain classic box; StudioWright switches that agent off instead.)"""
+        if await self.page.locator(s.DIRECT_BOX).count():
+            return True
+        return bool(await self.page.locator(s.AGENT_BOX).count()) and not (
+            await self.page.locator(s.CLASSIC_BOX).count()
+        )
 
     async def _command(self, icon: str | None = None) -> bool:
         """Whether the direct layout's box holds a command (the one with ``icon``)."""

@@ -273,7 +273,7 @@ on a different model without being told. Should one return for your account,
 | 13 | dearer than `--max-credits`, or price unreadable | no | `fix_input` |
 | 14 | made or maybe made, but not delivered | maybe / yes | `recover` |
 | 15 | a part of the page moved | no / maybe | `report` (run `sw doctor`) |
-| 16 | no such medium in the project | no | `fix_input` |
+| 16 | no such medium in the project, or no such project | no | `fix_input` |
 
 With `--json` the error is printed as above; MCP tools return the same facts.
 </details>
@@ -438,8 +438,8 @@ flowchart LR
   You type your password yourself, in Chrome.
 
 It handles both layouts Flow has at the moment: the classic prompt box, and the agent-first
-one Ultra accounts are getting, where it uses the direct commands so that nothing is handed
-to the agent. Notes for the curious: [Flow](docs/notes/flow.md) ·
+one some accounts are getting (its box sits on the project page or alone in the agent panel),
+where it uses the direct commands so that nothing is handed to the agent. Notes for the curious: [Flow](docs/notes/flow.md) ·
 [Flow Music](docs/notes/flow-music.md).
 
 ## How it compares
