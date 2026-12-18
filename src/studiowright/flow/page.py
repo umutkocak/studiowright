@@ -405,12 +405,15 @@ class FlowPage:
             await self.clear_blockers()
             if await self._shown(s.SETTINGS_BUTTON):
                 return
-            if await self.direct() and await self._shown(s.COMPOSER):
+            # The classic layout hides its settings button while its agent is on, and its
+            # side panel takes the prompt box away from the page: close it, then switch the
+            # agent off.
+            if await self._shown(s.AGENT_PANEL_CLOSE):
+                await self._click_briefly(s.AGENT_PANEL_CLOSE)
+            elif await self.direct() and await self._shown(s.COMPOSER):
                 return
-            # The classic layout hides its settings button while its agent is on.
-            for selector in (s.AGENT_PANEL_CLOSE, s.AGENT_ON):
-                if await self._shown(selector):
-                    await self.page.locator(selector).first.click()
+            elif await self._shown(s.AGENT_ON):
+                await self._click_briefly(s.AGENT_ON)
             if time.monotonic() > deadline:
                 if not (await self.page.evaluate(rpc.SESSION_JS))["csrf"]:
                     raise NotSignedIn(
@@ -422,6 +425,12 @@ class FlowPage:
     async def _shown(self, selector: str) -> bool:
         element = self.page.locator(selector).first
         return bool(await element.count()) and await element.is_visible()
+
+    async def _click_briefly(self, selector: str) -> None:
+        """Click what was just shown; it may be gone already (a closing panel, say), which
+        the next look at the page notices, so do not wait the default 30 s for it."""
+        with contextlib.suppress(PlaywrightTimeout):
+            await self.page.locator(selector).first.click(timeout=2000)
 
     async def clear_blockers(self) -> None:
         for selector in (s.COOKIE_REJECT, s.DIALOG_CLOSE):
@@ -436,9 +445,10 @@ class FlowPage:
 
     async def direct(self) -> bool:
         """True in the direct layout, where the prompt box belongs to Flow's agent unless a
-        slash command is set: the agent-centric classic box, or the agent's box on its own.
-        (The classic layout with its agent switched on also holds an agent box, inside a
-        plain classic box; StudioWright switches that agent off instead.)"""
+        slash command is set: the agent-centric classic box, or the agent's box on its own
+        when no side panel could be closed to bring it back. (The classic layout with its
+        agent switched on also holds an agent box, inside a plain classic box or in its side
+        panel; :meth:`ready` closes that panel and switches that agent off instead.)"""
         if await self.page.locator(s.DIRECT_BOX).count():
             return True
         return bool(await self.page.locator(s.AGENT_BOX).count()) and not (

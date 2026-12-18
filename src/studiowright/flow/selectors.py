@@ -11,8 +11,9 @@ command, ``/image``, ``/video`` or ``/animate``; the command then shows as a chi
 the same settings button.
 
 The direct box is a ``flow-creative-agent-prompt-box`` inside the classic
-``flow-prompt-box``. Some accounts (reported 2026-12-18) get the agent box alone, in Flow's
-agent panel, with no ``flow-prompt-box`` around it; :data:`BOX` matches either.
+``flow-prompt-box``. The classic layout shows the same agent box while its agent is on, and
+moves it into Flow's side panel (``flow-agent-panel``) when the panel is open; then the page
+has no ``flow-prompt-box`` at all. :data:`BOX` matches either box.
 """
 
 from __future__ import annotations
@@ -34,8 +35,12 @@ COMMAND_OPTION = "flow-direct-command-menu [role='option']"
 COMMAND_CHIP = f"{BOX} .direct-command-chip"
 COMMAND_REMOVE = f"{BOX} button.direct-command-chip-remove"
 #: The classic layout's agent: a side panel and a switch in the prompt box (a chip until
-#: November 2026). The settings button appears once both are off.
-AGENT_PANEL_CLOSE = f"flow-agent-panel button.header-action{icon('close')}"
+#: November 2026). The settings button appears once both are off. The panel's close button
+#: has had two icons; while the panel is open, the prompt box sits inside it.
+AGENT_PANEL_CLOSE = (
+    f"flow-agent-panel button.header-action{icon('close')}, "
+    f"flow-agent-panel button{icon('right_panel_close')}"
+)
 AGENT_ON = f"button.agent-mode-chip.agent-mode-chip-checked, {BOX} button.switch{icon('spark')}"
 OVERLAY = ".cdk-overlay-pane"
 SETTINGS_PANE = f"{OVERLAY}:has(flow-prompt-box-settings), {OVERLAY}:has([role='radiogroup'])"

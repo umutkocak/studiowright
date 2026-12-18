@@ -10,8 +10,9 @@ from studiowright.flow.page import FlowPage
 
 
 class FakeLocator:
-    def __init__(self, count: int) -> None:
+    def __init__(self, count: int, on_click=None) -> None:
         self._count = count
+        self._on_click = on_click
 
     @property
     def first(self) -> "FakeLocator":
@@ -23,19 +24,28 @@ class FakeLocator:
     async def is_visible(self) -> bool:
         return self._count > 0
 
-    async def click(self) -> None:
-        pass
+    async def click(self, **_options) -> None:
+        if self._on_click is not None:
+            self._on_click()
 
 
 class FakePage:
     """A page holding ``present`` selectors (each once); everything else is absent."""
 
-    def __init__(self, url: str, *present: str) -> None:
+    def __init__(self, url: str, *present: str, after_click=None) -> None:
         self.url = url
         self.present = set(present)
+        #: What the page holds after a click on a selector.
+        self.after_click = after_click or {}
+        self.clicked: list[str] = []
 
     def locator(self, selector: str) -> FakeLocator:
-        return FakeLocator(int(selector in self.present))
+        def click() -> None:
+            self.clicked.append(selector)
+            if selector in self.after_click:
+                self.present = set(self.after_click[selector])
+
+        return FakeLocator(int(selector in self.present), click)
 
     async def evaluate(self, _script: str) -> dict[str, str]:
         return {"csrf": "signed-in"}
@@ -54,7 +64,7 @@ PROJECT = "https://flow.google.com/project/p1"
         # The classic box with its agent switched on holds an agent box: still classic.
         ((s.CLASSIC_BOX, s.AGENT_BOX), False),
         ((s.DIRECT_BOX, s.CLASSIC_BOX, s.AGENT_BOX), True),
-        # The agent box alone, in the agent panel (reported 2026-12-18).
+        # The agent box alone, when no side panel could be closed to bring it back.
         ((s.AGENT_BOX,), True),
     ],
 )
@@ -65,6 +75,25 @@ async def test_direct_layout_is_told_from_the_boxes(present, direct):
 async def test_the_agent_box_alone_is_ready():
     page = FakePage(PROJECT, s.AGENT_BOX, s.COMPOSER)
     await FlowPage(page, "p1").ready(timeout_s=0.5)
+
+
+async def test_the_agent_side_panel_is_closed_and_the_agent_switched_off():
+    # Issue #6: a classic account with its agent on and the side panel open has no
+    # flow-prompt-box and no slash commands; closing the panel brings the classic box back.
+    page = FakePage(
+        PROJECT,
+        s.AGENT_BOX,
+        s.COMPOSER,
+        s.AGENT_PANEL_CLOSE,
+        after_click={
+            s.AGENT_PANEL_CLOSE: (s.CLASSIC_BOX, s.AGENT_BOX, s.COMPOSER, s.AGENT_ON),
+            s.AGENT_ON: (s.CLASSIC_BOX, s.COMPOSER, s.SETTINGS_BUTTON),
+        },
+    )
+    flow = FlowPage(page, "p1")
+    await flow.ready(timeout_s=2)
+    assert page.clicked == [s.AGENT_PANEL_CLOSE, s.AGENT_ON]
+    assert not await flow.direct()
 
 
 async def test_a_page_without_a_prompt_box_still_times_out():

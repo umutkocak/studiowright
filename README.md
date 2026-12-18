@@ -438,8 +438,9 @@ flowchart LR
   You type your password yourself, in Chrome.
 
 It handles both layouts Flow has at the moment: the classic prompt box, and the agent-first
-one some accounts are getting (its box sits on the project page or alone in the agent panel),
-where it uses the direct commands so that nothing is handed to the agent. Notes for the curious: [Flow](docs/notes/flow.md) ·
+one Ultra accounts are getting, where it uses the direct commands so that nothing is handed
+to the agent. When Flow's agent is on in the classic layout (inline or in its side panel),
+StudioWright closes the panel and switches the agent off. Notes for the curious: [Flow](docs/notes/flow.md) ·
 [Flow Music](docs/notes/flow-music.md).
 
 ## How it compares

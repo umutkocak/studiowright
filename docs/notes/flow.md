@@ -105,11 +105,13 @@ request the page signed would be circumvention. So:
 - **The agent's box (2026-12-18).** Inside the direct layout's `flow-prompt-box` sits
   `flow-creative-agent-prompt-box` > `flow-base-prompt-box` (composer, settings button,
   `flow-generate-icon-button`). The classic box holds the same agent box while its agent
-  switch is on, with the settings button hidden. A user reported accounts (paid Gemini plan)
-  whose project page has no `flow-prompt-box` at all: the agent box sits alone in
-  `flow-agent-panel`, so every selector is scoped to either box, and the agent box alone
-  counts as the direct layout. A project id Flow does not know redirects to
-  `/404?reason=project`.
+  switch is on, with the settings button hidden and no slash commands. Its
+  `right_panel_open` button ("use side panel") moves the agent box into `flow-agent-panel`,
+  and the page then has no `flow-prompt-box` at all (issues #5 and #6 saw this on a Pro
+  account). The panel's header has `forum` (sessions), `settings_2` (agent settings: ask
+  before generating, default image and video settings, memory) and `right_panel_close`;
+  closing it puts the box back, and the switch then turns the agent off. Every selector is
+  scoped to either box. A project id Flow does not know redirects to `/404?reason=project`.
 - Image settings (both layouts): aspect menu with 14 ratios, model menu, then, per model and
   account, resolution (`1k` / `2k`, Nano Banana 3) and a thinking level (three buttons with
   translated texts after `.settings-thinking-level-heading`). Flow remembers the last choice
